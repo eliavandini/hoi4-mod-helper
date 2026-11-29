@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::density::DensityParams;
 use super::doc::Doc;
 use super::kmeans::{self, Limits};
-use super::model::{Adjacency, Id, Index, Kind, Labels, Nation, Province, Region, State};
+use super::model::{Adjacency, Id, Index, Kind, Labels, Later, Nation, Province, Region, State};
 
 /// Parameters of the generate tools.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1412,6 +1412,16 @@ impl Doc {
     }
 
     pub fn new_nation_from(&mut self, states: &[Id]) -> Result<Id> {
+        self.make_nation(states, None)
+    }
+
+    /// A nation that starts without land, with cores on `states` (which
+    /// keep their owners); it comes into the game as `later` says.
+    pub fn new_landless_nation(&mut self, states: &[Id], later: Later) -> Result<Id> {
+        self.make_nation(states, Some(later))
+    }
+
+    fn make_nation(&mut self, states: &[Id], later: Option<Later>) -> Result<Id> {
         let states: Vec<Id> = states.iter().copied().filter(|&s| self.data.states.contains(s)).collect();
         if states.is_empty() {
             bail!("select states");
@@ -1446,9 +1456,19 @@ impl Doc {
             color: None,
             ideology: None,
             no_units: false,
+            later,
             extra: Default::default(),
         });
-        self.assign_states_to_nation(&states, n);
+        if later.is_some() {
+            for &s in &states {
+                let st = self.data.states.get_mut(s).unwrap();
+                let mut cores = st.core_nations();
+                cores.push(n);
+                st.cores = Some(cores);
+            }
+        } else {
+            self.assign_states_to_nation(&states, n);
+        }
         Ok(n)
     }
 

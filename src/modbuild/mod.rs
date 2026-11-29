@@ -779,6 +779,9 @@ fn build_into(
             .then(b.km2.total_cmp(&a.km2))
             .then(a.id.cmp(&b.id))
     });
+    // nations without land are not in the game at the start: no bookmark, no player
+    let in_game: Vec<&Nation> = by_rank.iter().copied().filter(|x| x.later.is_none()).collect();
+    anyhow::ensure!(!in_game.is_empty(), "every nation starts without land");
     let tag_of = countries::nation_tags(&nations.values().copied().collect::<Vec<_>>(), &vanilla::tags(&dirs.game)?)?;
     let country_of_state = |sid: Id| tag_of[&nation_of_state[&sid]].clone();
     let mut nat_adj: BTreeMap<Id, BTreeSet<Id>> = nations.keys().map(|&k| (k, BTreeSet::new())).collect();
@@ -804,10 +807,10 @@ fn build_into(
         capital.insert(tag_of[&nat.id].clone(), nat.capital_state);
     }
     let player_nat: &Nation = if meta.player.trim().is_empty() {
-        by_rank[0]
+        in_game[0]
     } else {
         let want = meta.player.trim().to_lowercase();
-        by_rank
+        in_game
             .iter()
             .find(|x| tag_of[&x.id].to_lowercase() == want)
             .or_else(|| by_rank.iter().find(|x| x.name.to_lowercase().contains(&want)))
@@ -1182,7 +1185,7 @@ set_popularities = {{
 
     // bookmark: the city and the larger towns as majors, the other towns as
     // minors; any village can be picked on the map
-    let mut shown: Vec<&Nation> = by_rank.iter().filter(|x| x.place != "village").copied().collect();
+    let mut shown: Vec<&Nation> = in_game.iter().filter(|x| x.place != "village").copied().collect();
     if !shown.iter().any(|x| x.id == player_nat.id) {
         shown.insert(0, player_nat);
     }
@@ -1227,6 +1230,12 @@ set_popularities = {{
         let (t, nm) = (&tag_of[&nat.id], q(short_name(&nat.name)));
         cloc.extend([format!(" {t}: \"{nm}\""), format!(" {t}_DEF: \"{nm}\""), format!(" {t}_ADJ: \"{nm}\"")]);
     }
+    let releasable: Vec<(String, String)> = by_rank.iter().filter(|x| x.later == Some(crate::editor::model::Later::Releasable)).map(|x| (tag_of[&x.id].clone(), short_name(&x.name).to_string())).collect();
+    if let Some((category, decisions, loc)) = countries::release_decisions(&releasable) {
+        write(&out.join("common/decisions/categories/mh_release_nations.txt"), &category)?;
+        write(&out.join("common/decisions/mh_release_nations.txt"), &decisions)?;
+        cloc.extend(loc);
+    }
     write_bom(&out.join("localisation/english/suedtirol_countries_l_english.yml"), &(cloc.join("\n") + "\n"))?;
 
     // tutorial: the vanilla one (Italy against Ethiopia) names state 550 and
@@ -1238,7 +1247,7 @@ set_popularities = {{
         let home = capital[&player];
         let home_p = vp[&home].0;
         let cands: Vec<Id> = if nat_adj[&player_nat.id].is_empty() {
-            nations.keys().copied().filter(|&k| k != player_nat.id).collect()
+            in_game.iter().map(|x| x.id).filter(|&k| k != player_nat.id).collect()
         } else {
             nat_adj[&player_nat.id].iter().copied().collect()
         };

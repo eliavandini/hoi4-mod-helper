@@ -139,6 +139,7 @@ pub fn of_script(parent: &str, key: &str) -> Option<Range> {
         (_, "set_stability" | "set_war_support" | "has_stability" | "has_war_support" | "surrender_progress") => SHARE,
         (_, "add_stability" | "add_war_support") => CHANGE,
         ("add_popularity", "popularity") => CHANGE,
+        ("start_civil_war" | "transfer_units_fraction", "size" | "army_ratio" | "navy_ratio" | "air_ratio") => SHARE,
         ("set_popularities", _) | ("set_political_party", "popularity") => PERCENT,
         ("set_politics", "election_frequency") => POSITIVE,
         (_, "set_research_slots" | "set_convoys") => COUNT,

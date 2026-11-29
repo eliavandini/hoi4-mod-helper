@@ -322,6 +322,33 @@ mod tests {
         assert_eq!(a.nation, Some(2));
     }
 
+    /// A nation without land: cores on the states, the owner stays, kept by
+    /// the cleanup and saved; gone with its last core.
+    #[test]
+    fn landless_nations() {
+        let dir = out_dir("landless");
+        let mut ed = Editor::new(Settings::default());
+        ed.doc = Some(tiny(dir.clone()));
+        let mut id = 0;
+        ed.run("new", |d, _| {
+            id = d.new_landless_nation(&[2], model::Later::Releasable)?;
+            Ok(String::new())
+        });
+        let d = &ed.doc.as_ref().unwrap().data;
+        let (n, b) = (d.nations.get(id).unwrap(), d.states.get(2).unwrap());
+        assert_eq!((n.later, n.capital_state, b.nation, b.core_nations()), (Some(model::Later::Releasable), 2, Some(2), vec![2, id]));
+        let msgs: Vec<String> = super::super::validate::validate(&super::super::validate::Snapshot::of(ed.doc.as_ref().unwrap())).into_iter().map(|i| i.msg).collect();
+        assert!(!msgs.iter().any(|m| m.contains("capital")), "{msgs:?}");
+        ed.doc.as_mut().unwrap().save().unwrap();
+        let l = model::load(&dir, &crate::util::Progress::default()).unwrap();
+        assert_eq!(l.data.nations.get(id).unwrap().later, Some(model::Later::Releasable));
+        ed.run("uncore", |d, _| {
+            d.data.states.get_mut(2).unwrap().cores = Some(vec![2]);
+            Ok(String::new())
+        });
+        assert!(!ed.doc.as_ref().unwrap().data.nations.contains(id), "no land and no cores: gone");
+    }
+
     /// The panel's edits survive selecting something else, changing level,
     /// undo and saving, as the user makes them (on a copy, as the panel does).
     #[test]

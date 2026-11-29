@@ -33,7 +33,8 @@ jobs:
           mkdir -p AppDir/usr/bin
           cp target/release/mod-helper AppDir/usr/bin/
           ln -s usr/bin/mod-helper AppDir/AppRun
-          cp packaging/mod-helper.svg AppDir/
+          # appimagetool makes the AppImage's own icon (.DirIcon) from a PNG only
+          cp packaging/mod-helper.png AppDir/
           cat > AppDir/mod-helper.desktop <<'EOF'
           [Desktop Entry]
           Type=Application

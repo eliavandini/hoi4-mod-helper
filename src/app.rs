@@ -22,6 +22,7 @@ use crate::tiles::TileManager;
 use crate::util::{self, Progress};
 use crate::vector::{self, VectorData};
 use crate::view::{self, Camera, DrawCtx};
+use crate::webtiles::{WebSource, WebTiles};
 
 enum JobOutput {
     Raster(Raster, FileGeoInfo),
@@ -91,6 +92,7 @@ pub struct App {
     user_moved_view: bool,
     zoom_to_on_load: Option<u64>,
     tiles: TileManager,
+    web: WebTiles,
     jobs_tx: Sender<JobDone>,
     jobs_rx: Receiver<JobDone>,
     next_id: u64,
@@ -135,6 +137,7 @@ impl App {
             user_moved_view: false,
             zoom_to_on_load: None,
             tiles: TileManager::new(),
+            web: WebTiles::new(),
             jobs_tx,
             jobs_rx,
             next_id: 1,
@@ -577,7 +580,7 @@ impl App {
         self.next_id += 1;
         let mut layer = Layer { id, cfg, state: LayerState::Unloaded, known: None };
         // a hidden layer is read only when shown
-        if layer.cfg.visible {
+        if layer.cfg.visible && layer.cfg.kind.reads_file() {
             self.start_load(&mut layer, ctx);
         }
         self.layers.push(layer);
@@ -590,6 +593,9 @@ impl App {
         let mut freed = false;
         for i in 0..self.layers.len() {
             let (visible, id) = (self.layers[i].cfg.visible, self.layers[i].id);
+            if !self.layers[i].cfg.kind.reads_file() {
+                continue;
+            }
             match self.layers[i].state.residency(visible) {
                 Residency::Load => {
                     let mut l = self.layers.remove(i);
@@ -617,14 +623,14 @@ impl App {
         layer.state = LayerState::Loading(progress.clone());
         let token = self.load_tokens.get(&layer.id).copied().unwrap_or(0) + 1;
         self.load_tokens.insert(layer.id, token);
-        let (tx, ctx, path, kind, crs, id) =
-            (self.jobs_tx.clone(), ctx.clone(), layer.cfg.path.clone(), layer.cfg.kind, self.crs, layer.id);
+        let (tx, ctx, path, kind, crs, id, mode) =
+            (self.jobs_tx.clone(), ctx.clone(), layer.cfg.path.clone(), layer.cfg.kind, self.crs, layer.id, layer.cfg.render_mode);
         std::thread::Builder::new()
             .name(format!("load-{id}"))
             .spawn(move || {
                 let t0 = Instant::now();
                 let result = match kind {
-                    LayerKind::Raster => raster::load(&path, &progress).map(|(r, g)| JobOutput::Raster(r, g)),
+                    LayerKind::Raster => raster::load_as(&path, &progress, mode).map(|(r, g)| JobOutput::Raster(r, g)),
                     LayerKind::OsmBoundaries => {
                         progress.set_stage("Waiting for another OSM import");
                         let _guard = OSM_LOCK.lock();
@@ -633,6 +639,7 @@ impl App {
                             JobOutput::Vector(VectorData::build(&b, crs))
                         })
                     }
+                    LayerKind::Web | LayerKind::HoiMap => Err(anyhow::anyhow!("nothing to read")),
                 };
                 log::info!("loaded {} in {:.2}s", path.display(), t0.elapsed().as_secs_f32());
                 let _ = tx.send(JobDone { layer: id, token, result: result.map_err(|e| format!("{e:#}")) });
@@ -776,6 +783,7 @@ impl App {
         dlg = match kind {
             LayerKind::Raster => dlg.add_filter("Rasters (BMP, TIFF, PNG, JPEG)", RASTER_EXTS),
             LayerKind::OsmBoundaries => dlg.add_filter("OpenStreetMap extracts (*.osm.pbf)", &["pbf"]),
+            LayerKind::Web | LayerKind::HoiMap => return,
         };
         if let Some(paths) = dlg.pick_files() {
             self.import_paths(paths, ctx);
@@ -1150,6 +1158,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Layers");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("+ Web", |ui| {
+                    for s in WebSource::ALL {
+                        if ui.button(s.label()).clicked() {
+                            let id = self.add_layer(LayerConfig::web(s), &ctx);
+                            self.selected = Some(id);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("A map from the internet under your maps: OpenStreetMap or satellite imagery (fetched as you look, kept on disk)");
                 if ui.button("+ OSM").on_hover_text("Import administrative boundaries from an .osm.pbf extract").clicked() {
                     self.import_dialog(LayerKind::OsmBoundaries, &ctx);
                 }
@@ -1179,6 +1198,8 @@ impl App {
                         let icon = match l.cfg.kind {
                             LayerKind::Raster => "🖼",
                             LayerKind::OsmBoundaries => "🗺",
+                            LayerKind::Web => "🌍",
+                            LayerKind::HoiMap => "🎖",
                         };
                         let selected = self.selected == Some(l.id);
                         let mut text = RichText::new(format!("{icon} {}", l.cfg.name));
@@ -1224,6 +1245,11 @@ impl App {
                     .collect();
                 let crs = self.crs;
                 action = layer_properties(ui, &mut self.layers[i], &others, crs);
+                if self.layers[i].cfg.kind == LayerKind::Web
+                    && let Some(e) = &self.web.last_error
+                {
+                    ui.colored_label(Color32::from_rgb(255, 110, 110), format!("last fetch failed: {e}"));
+                }
             } else {
                 ui.label(RichText::new("Select a layer to see its properties.").weak());
             }
@@ -1367,7 +1393,15 @@ impl App {
                     }
                 }
                 LayerState::Ready(LayerData::Vector(v)) => view::draw_vector(&dc, v, &l.cfg.vector_style, l.cfg.offset, l.cfg.opacity),
-                _ => {}
+                _ => match l.cfg.kind {
+                    LayerKind::Web => {
+                        if !self.web.draw(&dc, l.cfg.web, self.crs, l.cfg.opacity) {
+                            painter.text(rect.left_top() + egui::vec2(10.0, 10.0), Align2::LEFT_TOP, "web maps need a map projection (Map projection…)", FontId::proportional(13.0), Color32::LIGHT_GRAY);
+                        }
+                    }
+                    LayerKind::HoiMap => self.editor.draw_map(&dc, &mut self.tiles, self.crs, l.cfg.opacity),
+                    _ => {}
+                },
             }
         }
         if editing {
@@ -1390,8 +1424,10 @@ impl App {
             }
         }
         view::draw_scale_bar(&dc, crate::welcome::metres_per_unit(self.crs, self.cam.center[1]));
+        let credits: Vec<WebSource> = self.layers.iter().filter(|l| l.cfg.visible && l.cfg.kind == LayerKind::Web).map(|l| l.cfg.web).collect();
+        crate::webtiles::draw_attribution(&dc, &credits);
 
-        if self.layers.is_empty() && !editing {
+        if !self.layers.iter().any(|l| l.cfg.kind != LayerKind::HoiMap) && !editing && self.editor.doc.is_none() {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -1461,6 +1497,7 @@ impl App {
         let Some(s) = &mut self.screenshot else { return };
         let busy = self.layers.iter().any(|l| l.is_loading())
             || self.tiles.stats().2 > 0
+            || self.web.pending() > 0
             || ((self.editor.settings.active || self.content.settings.active) && self.editor.is_busy())
             || (self.content.settings.active && self.content.is_busy());
         s.idle_frames = if busy { 0 } else { s.idle_frames + 1 };
@@ -1490,6 +1527,27 @@ fn layer_properties(ui: &mut egui::Ui, layer: &mut Layer, others: &[(String, Geo
         ui.label("Name");
         ui.text_edit_singleline(&mut layer.cfg.name);
     });
+    match layer.cfg.kind {
+        LayerKind::Web => {
+            egui::ComboBox::from_label("Map").selected_text(layer.cfg.web.label()).show_ui(ui, |ui| {
+                for s in WebSource::ALL {
+                    ui.selectable_value(&mut layer.cfg.web, s, s.label());
+                }
+            });
+            ui.label(RichText::new(format!("Fetched from the internet as you look, kept in the cache folder for a month. {}", layer.cfg.web.attribution())).small().weak());
+            ui.add(egui::Slider::new(&mut layer.cfg.opacity, 0.0..=1.0).text("Opacity"));
+            if ui.button("Remove").clicked() {
+                action = Some(LayerAction::Remove(id));
+            }
+            return action;
+        }
+        LayerKind::HoiMap => {
+            ui.label(RichText::new("The map of the map editor (provinces, states, nations in the editor's colours). Move it in the list to show other maps above it.").small().weak());
+            ui.add(egui::Slider::new(&mut layer.cfg.opacity, 0.0..=1.0).text("Opacity"));
+            return action;
+        }
+        _ => {}
+    }
     ui.label(RichText::new(layer.cfg.path.display().to_string()).small().weak());
 
     match &layer.state {
@@ -1540,6 +1598,19 @@ fn layer_properties(ui: &mut egui::Ui, layer: &mut Layer, others: &[(String, Geo
         }
     });
     ui.add(egui::Slider::new(&mut layer.cfg.opacity, 0.0..=1.0).text("Opacity"));
+    if layer.cfg.kind == LayerKind::Raster {
+        let before = layer.cfg.render_mode;
+        egui::ComboBox::from_label("Render").selected_text(before.label()).show_ui(ui, |ui| {
+            for m in raster::RenderMode::ALL {
+                ui.selectable_value(&mut layer.cfg.render_mode, m, m.label());
+            }
+        })
+        .response
+        .on_hover_text("Full: the whole image decoded in memory, fast at every zoom. Conservative (as QGIS): a small overview in memory for zoomed-out views, and the parts on screen read from the file when zoomed in (256 MB of them kept). TIFFs only; other formats are always read whole.");
+        if layer.cfg.render_mode != before && action.is_none() {
+            action = Some(LayerAction::Reload(id));
+        }
+    }
 
     let pixel_size = layer.placement(project_crs).map(|p| p.pixel_size_world());
     ui.horizontal(|ui| {
@@ -1740,7 +1811,13 @@ impl eframe::App for App {
             self.editor.poll(&ctx);
         }
         let mut live: FxHashMap<u64, u64> = self.layers.iter().filter_map(|l| l.raster().map(|r| (l.id, r.generation))).collect();
-        if let Some(g) = self.editor.overlay_generation().filter(|_| self.editor.settings.active) {
+        // the HOI4 map is a layer: there in every mode once it is open
+        if !self.layers.iter().any(|l| l.cfg.kind == LayerKind::HoiMap) {
+            let mut cfg = LayerConfig::hoi_map();
+            cfg.opacity = self.editor.settings.opacity;
+            self.add_layer(cfg, &ctx);
+        }
+        if let Some(g) = self.editor.overlay_generation() {
             live.insert(editor::OVERLAY_LAYER, g);
         }
         // unsaved map edits: ask before quitting

@@ -240,7 +240,9 @@ pub fn validate(doc: &Snapshot) -> Vec<Issue> {
     let mut tags: FxHashMap<String, Id> = FxHashMap::default();
     for (n, nat) in d.nations.iter() {
         let cap = d.states.get(nat.capital_state);
-        if cap.is_none_or(|c| c.nation != Some(n) || c.impassable) {
+        // without land: one of the states it has cores on
+        let ours = |c: &State| if nat.later.is_some() { c.cores.as_ref().is_some_and(|x| x.contains(&n)) } else { c.nation == Some(n) };
+        if cap.is_none_or(|c| !ours(c) || c.impassable) {
             out.push(Issue {
                 severity: Severity::Error,
                 msg: format!("nation {} has no passable capital state", nat.name),
@@ -248,7 +250,7 @@ pub fn validate(doc: &Snapshot) -> Vec<Issue> {
                 prov: doc.index.states_of_nation(n).first().and_then(|&s| doc.index.provs_of_state(s).first().copied()),
             });
         }
-        if let Some(o) = cap.and_then(|c| c.occupier()) {
+        if let Some(o) = cap.filter(|_| nat.later.is_none()).and_then(|c| c.occupier()) {
             out.push(Issue {
                 severity: Severity::Warning,
                 msg: format!("the capital of {} is occupied by {}: it starts without its capital in its hands; pick another capital", nat.name, d.nation_name(o)),

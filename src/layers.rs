@@ -7,18 +7,28 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::geo::{self, Crs, FileGeoInfo, GeoTransform};
-use crate::raster::{Raster, RasterStyle};
+use crate::raster::{Raster, RasterStyle, RenderMode};
 use crate::tiles;
 use crate::util::Progress;
 use crate::vector::{VectorData, VectorStyle};
+use crate::webtiles::WebSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerKind {
     Raster,
     OsmBoundaries,
+    /// Web map tiles ([`LayerConfig::web`]): nothing to read.
+    Web,
+    /// The HOI4 map of the map editor, where it is in the list.
+    HoiMap,
 }
 
 impl LayerKind {
+    /// A file is read for it.
+    pub fn reads_file(self) -> bool {
+        matches!(self, LayerKind::Raster | LayerKind::OsmBoundaries)
+    }
+
     pub fn for_path(p: &std::path::Path) -> LayerKind {
         if p.to_string_lossy().to_ascii_lowercase().ends_with(".pbf") { LayerKind::OsmBoundaries } else { LayerKind::Raster }
     }
@@ -59,6 +69,12 @@ pub struct LayerConfig {
     pub raster_style: RasterStyle,
     #[serde(default)]
     pub vector_style: VectorStyle,
+    /// Of a web layer.
+    #[serde(default)]
+    pub web: WebSource,
+    /// How a raster is held: all in memory or read when shown.
+    #[serde(default)]
+    pub render_mode: RenderMode,
 }
 
 impl LayerConfig {
@@ -73,7 +89,17 @@ impl LayerConfig {
             georef_override: None,
             raster_style: RasterStyle::default(),
             vector_style: VectorStyle::default(),
+            web: WebSource::default(),
+            render_mode: RenderMode::default(),
         }
+    }
+
+    pub fn web(source: WebSource) -> Self {
+        LayerConfig { name: source.label().to_string(), kind: LayerKind::Web, web: source, ..LayerConfig::new(PathBuf::new()) }
+    }
+
+    pub fn hoi_map() -> Self {
+        LayerConfig { name: "HOI4 map".to_string(), kind: LayerKind::HoiMap, ..LayerConfig::new(PathBuf::new()) }
     }
 }
 
@@ -368,6 +394,17 @@ mod tests {
         assert_eq!(v.world_bounds(Crs::LAEA_EUROPE), Some([1.0, 2.0, 3.0, 4.0]));
         v.known = Some(Known::Vector { bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN], summary: String::new() });
         assert_eq!(v.world_bounds(Crs::LAEA_EUROPE), None, "an empty extract has no bounds");
+    }
+
+    #[test]
+    fn web_and_hoi_layers_in_the_project_file() {
+        for cfg in [LayerConfig::web(WebSource::Satellite), LayerConfig::hoi_map()] {
+            let back: LayerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!((back.kind, back.web, back.kind.reads_file()), (cfg.kind, cfg.web, false));
+        }
+        // a layer of a project from before web layers
+        let old: LayerConfig = serde_json::from_str(r#"{"name":"dem","path":"dem.tif","kind":"Raster"}"#).unwrap();
+        assert!(old.kind.reads_file() && old.web == WebSource::OpenStreetMap);
     }
 
     #[test]

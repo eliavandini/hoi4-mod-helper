@@ -47,6 +47,7 @@ pub mod wizard;
 pub mod script;
 pub mod source;
 pub mod store;
+pub mod territory;
 pub mod ui;
 pub mod units;
 pub mod validate;

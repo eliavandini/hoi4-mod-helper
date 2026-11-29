@@ -134,6 +134,7 @@ pub fn create_blank(dir: &Path, w: u32, h: u32, fill: Fill, proj: &Projection, m
                     color: None,
                     ideology: None,
                     no_units: false,
+                    later: None,
                     extra: Map::new(),
                 },
             );

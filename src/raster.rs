@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context as _, Result, bail};
@@ -39,7 +40,40 @@ pub struct Raster {
     pub data_range: Option<(f64, f64)>,
     /// Human-readable description of the source encoding.
     pub format: String,
+    /// Read the conservative way: `pixels` are an overview, the rest is
+    /// read from the file when shown.
+    pub lazy: Option<Arc<lazy::Lazy>>,
 }
+
+#[path = "raster_lazy.rs"]
+mod lazy;
+
+/// How a big raster of a layer is held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderMode {
+    /// Conservative when it would take more than [`AUTO_LIMIT`] decoded.
+    #[default]
+    Auto,
+    /// Decoded whole: fast at every zoom, as much memory as the image.
+    Full,
+    /// As QGIS does: an overview in memory, the rest read from the file when
+    /// shown (TIFFs; other formats are decoded whole).
+    Conservative,
+}
+
+impl RenderMode {
+    pub const ALL: [RenderMode; 3] = [RenderMode::Auto, RenderMode::Full, RenderMode::Conservative];
+    pub fn label(self) -> &'static str {
+        match self {
+            RenderMode::Auto => "Automatic (conservative over 1 GB)",
+            RenderMode::Full => "Full: all in memory",
+            RenderMode::Conservative => "Conservative: read when shown",
+        }
+    }
+}
+
+/// Decoded size over which [`RenderMode::Auto`] is conservative.
+pub const AUTO_LIMIT: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PixelValue {
@@ -90,11 +124,19 @@ impl Raster {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let i = y as usize * self.width as usize + x as usize;
+        if let Some(l) = &self.lazy {
+            // the value in the file (the overview's could be a neighbour's)
+            let (chunk, i) = l.pixel(x, y)?;
+            return Some(self.value_in(chunk.pixels(), i as usize));
+        }
+        Some(self.value_in(&self.pixels, y as usize * self.width as usize + x as usize))
+    }
+
+    fn value_in(&self, pixels: &Pixels, i: usize) -> PixelValue {
         let gray = |v: f64| {
             if v.is_nan() || self.nodata == Some(v) { PixelValue::NoData } else { PixelValue::Gray(v) }
         };
-        Some(match &self.pixels {
+        match pixels {
             Pixels::Indexed8 { data, palette } => {
                 let idx = data[i];
                 PixelValue::Index(idx, palette.get(idx as usize).copied().unwrap_or([0, 0, 0]))
@@ -104,7 +146,7 @@ impl Raster {
             Pixels::GrayF32(d) => gray(d[i] as f64),
             Pixels::Rgb8(d) => PixelValue::Rgb([d[3 * i], d[3 * i + 1], d[3 * i + 2]]),
             Pixels::Rgba8(d) => PixelValue::Rgba([d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3]]),
-        })
+        }
     }
 
     fn compute_range(&mut self) {
@@ -214,11 +256,31 @@ impl Raster {
     /// Render source pixels `[x0,x1) × [y0,y1)` at pyramid `level`
     /// (each output texel covers `2^level` source pixels per axis).
     pub fn render_tile(&self, style: &RasterStyle, level: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> ColorImage {
+        let Some(l) = &self.lazy else { return self.render_px(&self.pixels, self.width, style, level, x0, y0, x1, y1) };
+        let f = l.factor;
+        if 1u32 << level >= f {
+            // zoomed out: the overview (the tile's corners are multiples of 2^level)
+            let k = f.trailing_zeros();
+            return self.render_px(&self.pixels, l.ow, style, level - k, x0 / f, y0 / f, x1.div_ceil(f).min(l.ow), y1.div_ceil(f).min(l.oh));
+        }
+        match l.region(&self.pixels, x0, y0, x1, y1) {
+            Ok(px) => self.render_px(&px, x1 - x0, style, level, 0, 0, x1 - x0, y1 - y0),
+            Err(e) => {
+                log::warn!("raster tile {x0},{y0}: {e:#}");
+                let s = 1u32 << level;
+                ColorImage::new([(x1 - x0).div_ceil(s) as usize, (y1 - y0).div_ceil(s) as usize], vec![Color32::TRANSPARENT; ((x1 - x0).div_ceil(s) * (y1 - y0).div_ceil(s)) as usize])
+            }
+        }
+    }
+
+    /// [`Self::render_tile`] of `pixels`, `w` wide.
+    #[allow(clippy::too_many_arguments)]
+    fn render_px(&self, pixels: &Pixels, w: u32, style: &RasterStyle, level: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> ColorImage {
         let s = 1u32 << level;
         let tw = (x1 - x0).div_ceil(s) as usize;
         let th = (y1 - y0).div_ceil(s) as usize;
         let mut out = vec![Color32::TRANSPARENT; tw * th];
-        let region = Region { w: self.width as usize, s, x0, y0, x1, y1, tw, th };
+        let region = Region { w: w as usize, s, x0, y0, x1, y1, tw, th };
         let (lo, hi) = style.range.map(|r| (r[0], r[1])).unwrap_or_else(|| self.default_range());
         let scale = if hi > lo { 255.0 / (hi - lo) } else { 0.0 };
         let cmap = style.colormap.lut();
@@ -230,7 +292,7 @@ impl Raster {
                 cmap[((v - lo) * scale).clamp(0.0, 255.0) as usize]
             }
         };
-        match &self.pixels {
+        match pixels {
             Pixels::Indexed8 { data, palette } => {
                 let mut lut = [[0u8, 0, 0, 255]; 256];
                 for (l, p) in lut.iter_mut().zip(palette) {
@@ -337,6 +399,11 @@ fn premul(c: [u8; 4]) -> Color32 {
 
 /// Load a raster and its georeferencing from disk.
 pub fn load(path: &Path, progress: &Progress) -> Result<(Raster, FileGeoInfo)> {
+    load_as(path, progress, RenderMode::Full)
+}
+
+/// [`load`], a TIFF the way `mode` says.
+pub fn load_as(path: &Path, progress: &Progress, mode: RenderMode) -> Result<(Raster, FileGeoInfo)> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mut magic = [0u8; 4];
     File::open(path)
@@ -348,7 +415,7 @@ pub fn load(path: &Path, progress: &Progress) -> Result<(Raster, FileGeoInfo)> {
     let mut raster = if &magic[..2] == b"BM" {
         load_bmp(path, progress)?
     } else if &magic == b"II*\0" || &magic == b"MM\0*" || &magic == b"II+\0" || &magic == b"MM\0+" {
-        load_tiff(path, progress, &mut geo)?
+        load_tiff(path, progress, &mut geo, mode)?
     } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
         load_with_image_crate(path)?
     } else {
@@ -528,7 +595,7 @@ fn load_bmp(path: &Path, progress: &Progress) -> Result<Raster> {
         _ => bail!("unsupported BMP variant: {bpp} bits per pixel, compression {compression}"),
     };
     progress.set(1.0);
-    Ok(Raster { width: w as u32, height: h as u32, pixels, nodata: None, data_range: None, format })
+    Ok(Raster { width: w as u32, height: h as u32, pixels, nodata: None, data_range: None, format, lazy: None })
 }
 
 fn bmp_palette_format(px: &Pixels, bpp: u16, extra: &str) -> String {
@@ -612,6 +679,9 @@ use tiff::ColorType;
 
 type TiffDecoder = Decoder<BufReader<File>>;
 
+/// The TIFF compression code of Zstandard (GDAL's `COMPRESS=ZSTD`).
+const ZSTD: u16 = 50000;
+
 fn open_tiff(path: &Path) -> Result<TiffDecoder> {
     Ok(Decoder::new(BufReader::with_capacity(1 << 20, File::open(path)?))?.with_limits(Limits::unlimited()))
 }
@@ -665,7 +735,7 @@ fn decode_parallel<S, D: Send>(
     })
 }
 
-fn load_tiff(path: &Path, progress: &Progress, geo: &mut FileGeoInfo) -> Result<Raster> {
+fn load_tiff(path: &Path, progress: &Progress, geo: &mut FileGeoInfo, mode: RenderMode) -> Result<Raster> {
     let mut dec = open_tiff(path)?;
     let (w, h) = dec.dimensions()?;
     read_geotiff_tags(&mut dec, geo);
@@ -675,6 +745,14 @@ fn load_tiff(path: &Path, progress: &Progress, geo: &mut FileGeoInfo) -> Result<
         .flatten()
         .and_then(|v| v.into_string().ok())
         .and_then(|s| s.trim_matches(|c: char| c == '\0' || c.is_whitespace()).parse::<f64>().ok());
+    let lazy = match mode {
+        RenderMode::Full => false,
+        RenderMode::Conservative => true,
+        RenderMode::Auto => lazy::decoded_size(&mut dec).is_some_and(|b| b > AUTO_LIMIT),
+    };
+    if lazy {
+        return lazy::load(path, progress, dec, w, h, nodata);
+    }
     progress.set_stage("Decoding");
 
     // 8-bit images are decoded by our own chunk reader: the tiff crate
@@ -682,7 +760,7 @@ fn load_tiff(path: &Path, progress: &Progress, geo: &mut FileGeoInfo) -> Result<
     if let Some(layout) = Raw8Layout::detect(&mut dec, w, h)? {
         drop(dec);
         let (pixels, format) = load_raw8_tiff(path, layout, w, h, progress)?;
-        return Ok(Raster { width: w, height: h, pixels, nodata, data_range: None, format });
+        return Ok(Raster { width: w, height: h, pixels, nodata, data_range: None, format, lazy: None });
     }
 
     let ct = dec.colortype()?;
@@ -724,7 +802,7 @@ fn load_tiff(path: &Path, progress: &Progress, geo: &mut FileGeoInfo) -> Result<
     )?;
 
     let (pixels, format) = asm.finish()?;
-    Ok(Raster { width: w, height: h, pixels, nodata, data_range: None, format })
+    Ok(Raster { width: w, height: h, pixels, nodata, data_range: None, format, lazy: None })
 }
 
 /// Layout of an 8-bit-per-sample, pixel-interleaved TIFF we can decode ourselves.
@@ -756,7 +834,7 @@ impl Raw8Layout {
             && bps.iter().all(|&b| b == 8)
             && sample_format.iter().all(|&f| f == 1)
             && (planar == 1 || spp == 1)
-            && matches!(compression, 1 | 5 | 8 | 32946 | 32773)
+            && matches!(compression, 1 | 5 | 8 | 32946 | 32773 | ZSTD)
             && matches!(predictor, 1 | 2);
         if !supported {
             if photometric == 3 {
@@ -792,75 +870,90 @@ impl Raw8Layout {
     }
 }
 
+impl Raw8Layout {
+    /// Chunk origin and size as stored (tiles are always full size, the
+    /// last strip is cropped).
+    fn geom(&self, i: u32, w: u32, h: u32) -> ((usize, usize), (u32, u32)) {
+        let across = w.div_ceil(self.cw);
+        let (x0, y0) = ((i % across) * self.cw, (i / across) * self.ch);
+        let stored = if self.tiled { (self.cw, self.ch) } else { (self.cw, self.ch.min(h.saturating_sub(y0))) };
+        ((x0 as usize, y0 as usize), stored)
+    }
+
+    /// The samples of chunk `i`, `stored` wide and high (see [`Self::geom`]).
+    fn decode(&self, file: &mut File, i: u32, stored: (u32, u32)) -> Result<Vec<u8>> {
+        let (sw, sh) = stored;
+        let spp = self.spp;
+        let expected = sw as usize * sh as usize * spp;
+        let mut raw = vec![0u8; self.counts[i as usize] as usize];
+        file.seek(SeekFrom::Start(self.offsets[i as usize]))?;
+        file.read_exact(&mut raw)?;
+        let mut data = match self.compression {
+            1 => raw,
+            8 | 32946 => {
+                let mut d = Vec::with_capacity(expected);
+                flate2::read::ZlibDecoder::new(&raw[..]).read_to_end(&mut d)?;
+                d
+            }
+            5 => weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(&raw)?,
+            ZSTD => zstd::stream::decode_all(&raw[..])?,
+            _ => unpack_packbits(&raw, expected),
+        };
+        data.resize(expected, 0);
+        if self.predictor == 2 {
+            for row in data.chunks_mut(sw as usize * spp) {
+                for x in spp..row.len() {
+                    row[x] = row[x].wrapping_add(row[x - spp]);
+                }
+            }
+        }
+        Ok(data)
+    }
+
+    /// Samples as decoded → pixels, and the format's description.
+    fn pixels(&self, mut out: Vec<u8>) -> (Pixels, String) {
+        let comp = match self.compression {
+            1 => "",
+            5 => ", LZW",
+            32773 => ", PackBits",
+            ZSTD => ", ZSTD",
+            _ => ", Deflate",
+        };
+        match (self.spp, &self.colormap) {
+            (1, Some(cm)) => {
+                let n = cm.len() / 3;
+                let palette = (0..n.min(256)).map(|i| [(cm[i] >> 8) as u8, (cm[n + i] >> 8) as u8, (cm[2 * n + i] >> 8) as u8]).collect();
+                (Pixels::Indexed8 { data: out, palette }, format!("8-bit palette TIFF{comp} ({n} colours)"))
+            }
+            (1, None) => {
+                if self.photometric == 0 {
+                    out.par_iter_mut().for_each(|v| *v = 255 - *v); // WhiteIsZero
+                }
+                (Pixels::Gray8(out), format!("8-bit grayscale TIFF{comp}"))
+            }
+            (2, _) => (Pixels::Rgba8(out.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()), format!("8-bit gray+alpha TIFF{comp}")),
+            (3, _) => (Pixels::Rgb8(out), format!("24-bit RGB TIFF{comp}")),
+            _ => (Pixels::Rgba8(out), format!("32-bit RGBA TIFF{comp}")),
+        }
+    }
+}
+
 fn load_raw8_tiff(path: &Path, l: Raw8Layout, w: u32, h: u32, progress: &Progress) -> Result<(Pixels, String)> {
     let (wu, hu, spp) = (w as usize, h as usize, l.spp);
-    let across = w.div_ceil(l.cw);
-    // Chunk origin and size as stored (tiles are always full size, the last strip is cropped).
-    let geom = |i: u32| {
-        let (x0, y0) = ((i % across) * l.cw, (i / across) * l.ch);
-        let stored = if l.tiled { (l.cw, l.ch) } else { (l.cw, l.ch.min(h.saturating_sub(y0))) };
-        ((x0 as usize, y0 as usize), stored)
-    };
     let mut out = vec![0u8; wu * hu * spp];
     decode_parallel(
         l.offsets.len() as u32,
         progress,
         || Ok(File::open(path)?),
-        |file, i| {
-            let (_, (sw, sh)) = geom(i);
-            let expected = sw as usize * sh as usize * spp;
-            let mut raw = vec![0u8; l.counts[i as usize] as usize];
-            file.seek(SeekFrom::Start(l.offsets[i as usize]))?;
-            file.read_exact(&mut raw)?;
-            let mut data = match l.compression {
-                1 => raw,
-                8 | 32946 => {
-                    let mut d = Vec::with_capacity(expected);
-                    flate2::read::ZlibDecoder::new(&raw[..]).read_to_end(&mut d)?;
-                    d
-                }
-                5 => weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(&raw)?,
-                _ => unpack_packbits(&raw, expected),
-            };
-            data.resize(expected, 0);
-            if l.predictor == 2 {
-                for row in data.chunks_mut(sw as usize * spp) {
-                    for x in spp..row.len() {
-                        row[x] = row[x].wrapping_add(row[x - spp]);
-                    }
-                }
-            }
-            Ok(data)
-        },
+        |file, i| l.decode(file, i, l.geom(i, w, h).1),
         |i, data| {
-            let ((x0, y0), (sw, sh)) = geom(i);
+            let ((x0, y0), (sw, sh)) = l.geom(i, w, h);
             let copy = ((sw as usize).min(wu.saturating_sub(x0)), (sh as usize).min(hu.saturating_sub(y0)));
             copy_rows(&mut out, wu, spp, (x0, y0), copy, &data, sw as usize);
             Ok(())
         },
     )?;
-    let comp = match l.compression {
-        1 => "",
-        5 => ", LZW",
-        32773 => ", PackBits",
-        _ => ", Deflate",
-    };
-    Ok(match (spp, l.colormap) {
-        (1, Some(cm)) => {
-            let n = cm.len() / 3;
-            let palette = (0..n.min(256)).map(|i| [(cm[i] >> 8) as u8, (cm[n + i] >> 8) as u8, (cm[2 * n + i] >> 8) as u8]).collect();
-            (Pixels::Indexed8 { data: out, palette }, format!("8-bit palette TIFF{comp} ({n} colours)"))
-        }
-        (1, None) => {
-            if l.photometric == 0 {
-                out.par_iter_mut().for_each(|v| *v = 255 - *v); // WhiteIsZero
-            }
-            (Pixels::Gray8(out), format!("8-bit grayscale TIFF{comp}"))
-        }
-        (2, _) => (Pixels::Rgba8(out.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()), format!("8-bit gray+alpha TIFF{comp}")),
-        (3, _) => (Pixels::Rgb8(out), format!("24-bit RGB TIFF{comp}")),
-        _ => (Pixels::Rgba8(out), format!("32-bit RGBA TIFF{comp}")),
-    })
+    Ok(l.pixels(out))
 }
 
 fn unpack_packbits(src: &[u8], expected: usize) -> Vec<u8> {
@@ -1049,7 +1142,7 @@ fn load_with_image_crate(path: &Path) -> Result<Raster> {
         other => (Pixels::Rgba8(other.to_rgba8().into_raw()), "RGBA"),
     };
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
-    Ok(Raster { width: w, height: h, pixels, nodata: None, data_range: None, format: format!("{format} {ext}") })
+    Ok(Raster { width: w, height: h, pixels, nodata: None, data_range: None, format: format!("{format} {ext}"), lazy: None })
 }
 
 #[cfg(test)]
@@ -1096,6 +1189,7 @@ mod tests {
             nodata: None,
             data_range: None,
             format: String::new(),
+            lazy: None,
         };
         let img = r.render_tile(&RasterStyle::default(), 1, 0, 0, 4, 2);
         assert_eq!(img.size, [2, 1]);
@@ -1117,6 +1211,111 @@ mod tests {
         assert_eq!((a.width, a.height), (b.width, b.height));
         assert!(da == db, "pixel data differs");
         assert_eq!(pa, pb, "palettes differ");
+    }
+
+    /// A grayscale TIFF of one strip compressed with ZSTD (code 50000).
+    fn zstd_tiff(bps: u16, samples: &[u8]) -> Vec<u8> {
+        let data = zstd::stream::encode_all(samples, 3).unwrap();
+        let n = (samples.len() / (bps as usize / 8)) as u32;
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes());
+        let tags: [(u16, u16, u32); 9] = [(256, 3, n), (257, 3, 1), (258, 3, bps as u32), (259, 3, 50000), (262, 3, 1), (273, 4, 0), (277, 3, 1), (278, 3, 1), (279, 4, data.len() as u32)];
+        let data_at = 8 + 2 + tags.len() as u32 * 12 + 4;
+        t.extend((tags.len() as u16).to_le_bytes());
+        for (tag, ty, v) in tags {
+            let v = if tag == 273 { data_at } else { v };
+            t.extend(tag.to_le_bytes());
+            t.extend(ty.to_le_bytes());
+            t.extend(1u32.to_le_bytes());
+            if ty == 3 {
+                t.extend((v as u16).to_le_bytes());
+                t.extend([0, 0]);
+            } else {
+                t.extend(v.to_le_bytes());
+            }
+        }
+        t.extend(0u32.to_le_bytes());
+        t.extend(data);
+        t
+    }
+
+    #[test]
+    fn zstd_tiffs() {
+        let dir = std::env::temp_dir().join(format!("mh-zstd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Progress::default();
+        // 8 bits: the fast reader
+        let f = dir.join("a.tif");
+        std::fs::write(&f, zstd_tiff(8, &[1, 2, 3, 250])).unwrap();
+        let (r, _) = load(&f, &p).unwrap();
+        assert!(matches!(&r.pixels, Pixels::Gray8(d) if d == &[1, 2, 3, 250]), "{}", r.format);
+        assert!(r.format.contains("ZSTD"), "{}", r.format);
+        // 16 bits: the tiff crate
+        let f = dir.join("b.tif");
+        std::fs::write(&f, zstd_tiff(16, &[1, 0, 0, 1])).unwrap();
+        let (r, _) = load(&f, &p).unwrap();
+        assert!(matches!(&r.pixels, Pixels::Gray16(d) if d == &[1, 256]), "{}", r.format);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read the conservative way, a big TIFF shows the same pixels and
+    /// values as decoded whole; zoomed out it shows its overview.
+    #[test]
+    fn conservative_reads_match_full() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let dir = std::env::temp_dir().join(format!("mh-lazy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (8200u32, 40u32);
+        let p8 = dir.join("g8.tif");
+        let d8: Vec<u8> = (0..w * h).map(|i| ((i % w) * 7 + (i / w) * 13) as u8).collect();
+        TiffEncoder::new(std::fs::File::create(&p8).unwrap()).unwrap().write_image::<colortype::Gray8>(w, h, &d8).unwrap();
+        let p16 = dir.join("g16.tif");
+        let d16: Vec<u16> = (0..w * h).map(|i| ((i % w) * 5 + (i / w) * 300) as u16).collect();
+        TiffEncoder::new(std::fs::File::create(&p16).unwrap()).unwrap().write_image::<colortype::Gray16>(w, h, &d16).unwrap();
+        let pr = Progress::default();
+        for p in [&p8, &p16] {
+            let (full, _) = load_as(p, &pr, RenderMode::Full).unwrap();
+            let (lazy, _) = load_as(p, &pr, RenderMode::Conservative).unwrap();
+            let l = lazy.lazy.as_ref().expect("conservative");
+            assert!(full.lazy.is_none() && l.factor == 4 && (l.ow, l.oh) == (2050, 10), "{}", lazy.format);
+            assert_eq!((lazy.width, lazy.height), (w, h));
+            assert!(lazy.byte_size() * 8 < full.byte_size(), "the overview is small");
+            // zoomed in: the same pixels, from the file
+            let st = RasterStyle { range: Some([0.0, 255.0]), ..Default::default() };
+            for (level, x0, x1) in [(0, 4096, 4352), (1, 7680, 8200)] {
+                let (a, b) = (full.render_tile(&st, level, x0, 0, x1, h), lazy.render_tile(&st, level, x0, 0, x1, h));
+                assert!(a.size == b.size && a.pixels == b.pixels, "level {level}");
+            }
+            // zoomed out: the overview, the same size of tile
+            assert_eq!(lazy.render_tile(&st, 3, 0, 0, w, h).size, full.render_tile(&st, 3, 0, 0, w, h).size);
+            for (x, y) in [(0, 0), (8199, 39), (4321, 17)] {
+                assert_eq!(format!("{:?}", lazy.value_at(x, y)), format!("{:?}", full.value_at(x, y)));
+            }
+        }
+        // automatic: whole when small
+        assert!(load_as(&p8, &pr, RenderMode::Auto).unwrap().0.lazy.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Time and peak memory of a big TIFF read one way:
+    /// `MOD_HELPER_BIG_TIFF=<file> MOD_HELPER_MODE=full|conservative cargo test --release big_tiff -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a big TIFF (MOD_HELPER_BIG_TIFF)"]
+    fn big_tiff() {
+        let path = std::path::PathBuf::from(std::env::var_os("MOD_HELPER_BIG_TIFF").unwrap());
+        let mode = if std::env::var("MOD_HELPER_MODE").as_deref() == Ok("full") { RenderMode::Full } else { RenderMode::Conservative };
+        let peak = || std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.to_string())).unwrap_or_default();
+        let t = std::time::Instant::now();
+        let (r, _) = load_as(&path, &Progress::default(), mode).unwrap();
+        println!("{mode:?}: {} × {} {} read in {:.1}s, {}", r.width, r.height, r.format, t.elapsed().as_secs_f32(), peak());
+        let st = RasterStyle::default();
+        let t = std::time::Instant::now();
+        // a zoomed-in tile in the middle, then a view of the whole image
+        let (cx, cy) = (r.width / 2 / 256 * 256, r.height / 2 / 256 * 256);
+        let a = r.render_tile(&st, 0, cx, cy, cx + 256, cy + 256);
+        let lv = 32 - (r.width.max(r.height) / 256).leading_zeros();
+        let b = r.render_tile(&st, lv, 0, 0, r.width, r.height);
+        println!("tiles {:?} {:?} in {:.2}s; value at the centre {:?}; {}", a.size, b.size, t.elapsed().as_secs_f32(), r.value_at(cx, cy), peak());
     }
 
     #[test]

@@ -581,7 +581,7 @@ mod tests {
 
     fn src(w: u32, h: u32, pixels: Pixels, gt: Option<GeoTransform>) -> Source {
         let geo = FileGeoInfo { transform: gt.map(|g| (g, "test".into())), crs: None, nodata: None };
-        Source { path: "t.png".into(), raster: Raster { width: w, height: h, pixels, nodata: None, data_range: None, format: String::new() }, geo }
+        Source { path: "t.png".into(), raster: Raster { width: w, height: h, pixels, nodata: None, data_range: None, format: String::new(), lazy: None }, geo }
     }
 
     #[test]

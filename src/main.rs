@@ -18,6 +18,7 @@ mod tiles;
 mod util;
 mod vector;
 mod view;
+mod webtiles;
 mod welcome;
 mod zip;
 

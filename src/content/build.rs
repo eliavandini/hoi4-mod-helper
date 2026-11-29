@@ -137,7 +137,8 @@ const OOB_PROVINCE_KEYS: [&str; 3] = ["location", "naval_base", "base"];
 /// and states changed as `ids` says, and how many changed (None: none did).
 /// What counts as a province or a state:
 /// - the value of `capital`, `state` and the state effects and triggers
-///   (`owns_state`, `transfer_state`, …), a state;
+///   (`owns_state`, `transfer_state`, …), and the numbers of a `states = { … }`
+///   list (`start_civil_war`), a state;
 /// - the value of `province`, `controls_province`, … and of `id` in a
 ///   `province = { … }` or `set_province_name = { … }` block, a province;
 ///   in an order of battle also `location`, `naval_base` and `base`; in
@@ -162,7 +163,7 @@ pub fn renumber_ids(rel: &str, text: &str, ids: &Renumbering) -> Option<(String,
                 if let Some(a) = i.atom().filter(|a| !a.quoted)
                     && let Ok(v) = a.text.parse::<u32>()
                 {
-                    let state = key == "capital" || key == "state" || super::validate::STATE_KEYS.contains(&key.as_str());
+                    let state = key == "capital" || key == "state" || super::validate::STATE_KEYS.contains(&key.as_str()) || (key.is_empty() && parent == "states");
                     let province = PROVINCE_KEYS.contains(&key.as_str())
                         || (self.oob && OOB_PROVINCE_KEYS.contains(&key.as_str()))
                         || (self.rules && key == "icon")
@@ -301,6 +302,8 @@ mod tests {
             t,
             "\u{feff}capital = 2\nset_research_slots = 3\nif = { limit = { owns_state = 3 } 3 = { add_core_of = TYR } }\nrandom_list = { 3 = { transfer_state = 2 } 4 = { } }\nadd_building_construction = { type = naval_base province = 4 level = 1 }\nset_province_name = { id = 2 name = \"4\" }\nbuildings = { 4 = { naval_base = 3 } }\n"
         );
+        let cw = "start_civil_war = { ideology = fascism states = { 3 4 1 } }";
+        assert_eq!(renumber_ids("events/x.txt", cw, &ids).unwrap(), ("start_civil_war = { ideology = fascism states = { 2 3 1 } }".to_string(), 2));
         // a number the map has nothing for, and a file without any: as they are
         assert_eq!(renumber_ids("history/units/x.txt", "units = { division = { location = 2 } }", &ids), None);
         assert_eq!(renumber_ids("common/ideas/x.txt", "ideas = { country = { x = { cost = 4 } } }", &ids), None);

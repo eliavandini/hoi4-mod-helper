@@ -152,6 +152,8 @@ pub enum Param {
     Tag,
     /// A state of the map.
     State,
+    /// States of the map, separated by spaces (or `all`).
+    States,
     /// The id of a definition of a kind (the content's and the base game's).
     Ref(Kind),
     /// A localisation key.
@@ -239,6 +241,26 @@ pub const EFFECTS: &[Item] = &[
     it("Military", "Load an order of battle", "load_oob", &[("File (history/units)", Text, "")], "load_oob = {0}"),
     it("Military", "Declare war", "declare_war_on", &[("Country", Tag, ""), ("War goal", WarGoal, "annex_everything")], "declare_war_on = {\n\ttarget = {0}\n\ttype = {1}\n}"),
     it("Military", "White peace", "white_peace", TAG, "white_peace = {0}"),
+    it(
+        "Military",
+        "Civil war",
+        "start_civil_war",
+        &[
+            ("Rebel ideology", Ref(Kind::Ideology), "fascism"),
+            ("Share they get (0 to 1)", Number, "0.4"),
+            ("Their states", States, ""),
+            ("Name to find them by later", Word, "rebels"),
+        ],
+        "start_civil_war = {\n\tideology = {0}\n\tsize = {1}\n\tstates = { {2} }\n\t# the rebels get a new tag: event_target:{3}\n\tsave_global_event_target_as = {3}\n}",
+    ),
+    // a nation of the map without land (made with "New rebels") rises in its cores
+    it(
+        "Military",
+        "Rebels rise",
+        "transfer_units_fraction",
+        &[("Rebel nation", Tag, ""), ("Share of the army they get (0 to 1)", Number, "0.4")],
+        "every_owned_state = {\n\tlimit = { is_core_of = {0} }\n\ttransfer_state_to = {0}\n}\ntransfer_units_fraction = {\n\ttarget = {0}\n\tsize = {1}\n}\n{0} = { declare_war_on = { target = PREV type = annex_everything } }",
+    ),
     // research and industry
     it("Research and industry", "Research slot", "add_research_slot", &[("Slots", Number, "1")], "add_research_slot = {0}"),
     it("Research and industry", "Research bonus", "add_tech_bonus", &[("Bonus (0 to 1)", Number, "0.5"), ("Uses", Number, "1"), ("Category", TechCategory, "infantry_weapons")], "add_tech_bonus = {\n\tbonus = {0}\n\tuses = {1}\n\tcategory = {2}\n}"),
@@ -357,6 +379,7 @@ pub fn render(item: &Item, values: &[String]) -> String {
         let v = match p {
             Text => script::quote(v),
             Number | YesNo | Date => v.to_string(),
+            States => v.split_whitespace().collect::<Vec<_>>().join(" "),
             _ => script::word(v),
         };
         out = out.replace(&format!("{{{i}}}"), &v);
@@ -375,6 +398,9 @@ pub fn missing(item: &Item, values: &[String], caps: &crate::modbuild::buildings
         }
         if *p == Number && v.parse::<f64>().is_err() {
             return Some(format!("{label} is not a number"));
+        }
+        if *p == States && !(v == "all" || v.split_whitespace().all(|s| s.parse::<u32>().is_ok())) {
+            return Some(format!("{label}: state numbers separated by spaces, or all"));
         }
         if *p == Date && !is_date(v) {
             return Some(format!("{label}: a date is year.month.day (1936.1.1)"));
@@ -588,6 +614,17 @@ mod tests {
             missing(b, &["12".into(), "infrastructure".into(), "6".into()], &caps).as_deref(),
             Some("add_building_construction level = 6: infrastructure goes to 5 at most in a state")
         );
+        let cw = EFFECTS.iter().find(|i| i.key == "start_civil_war").unwrap();
+        let v = |s: &str, st: &str| vec!["fascism".to_string(), s.into(), st.into(), "rebels".into()];
+        assert_eq!(missing(cw, &v("0.4", " 52  53 "), &caps), None);
+        assert!(render(cw, &v("0.4", " 52  53 ")).contains("states = { 52 53 }"));
+        assert_eq!(missing(cw, &v("0.4", "all"), &caps), None);
+        assert!(missing(cw, &v("0.4", "52, 53"), &caps).is_some_and(|m| m.contains("separated by spaces")));
+        assert_eq!(missing(cw, &v("1.5", "52"), &caps).as_deref(), Some("start_civil_war size = 1.5: from 0 to 1"));
+        let rb = EFFECTS.iter().find(|i| i.label == "Rebels rise").unwrap();
+        assert_eq!(missing(rb, &["TUS".into(), "0.4".into()], &caps), None);
+        assert!(render(rb, &["TUS".into(), "0.4".into()]).contains("TUS = { declare_war_on = { target = PREV"));
+        assert_eq!(missing(rb, &["TUS".into(), "2".into()], &caps).as_deref(), Some("transfer_units_fraction size = 2: from 0 to 1"));
         let st = EFFECTS.iter().find(|i| i.key == "add_stability").unwrap();
         assert_eq!(missing(st, &["0.1".into()], &caps), None);
         assert_eq!(missing(st, &["10".into()], &caps).as_deref(), Some("add_stability = 10: from -1 to 1"));

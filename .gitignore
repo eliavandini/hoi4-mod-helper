@@ -1,3 +1,7 @@
 /target
 # per-machine viewer state (layers, view, editor settings), recreated on first run
 /mod-helper.project.json
+
+# graphify working files (the graph itself is committed)
+/graphify-out/cache/
+/graphify-out/20*/

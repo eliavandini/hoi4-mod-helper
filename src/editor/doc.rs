@@ -455,11 +455,25 @@ impl Doc {
                 state_px[p.state as usize] += self.stats.get(pid).px as u64;
             }
         }
+        // a nation without land is there while it has cores
+        let mut cored: Vec<Vec<Id>> = vec![Vec::new(); d.nations.cap()];
+        for (sid, s) in d.states.iter() {
+            for &n in s.cores.iter().flatten() {
+                if let Some(c) = cored.get_mut(n as usize) {
+                    c.push(sid);
+                }
+            }
+        }
         for n in d.nations.ids() {
-            let own = &nation_states[n as usize];
+            let landless = nation_states[n as usize].is_empty() && d.nations.get(n).is_some_and(|x| x.later.is_some());
+            let own = if landless { &cored[n as usize] } else { &nation_states[n as usize] };
             if own.is_empty() {
                 d.nations.remove(n);
                 continue;
+            }
+            if !landless {
+                // with land it is in the game from the start
+                d.nations.get_mut(n).unwrap().later = None;
             }
             let nat = d.nations.get(n).unwrap();
             let cap_ok = own.contains(&nat.capital_state) && !d.states.get(nat.capital_state).is_some_and(|s| s.impassable);

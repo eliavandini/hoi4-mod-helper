@@ -4,7 +4,7 @@
 //! named. The wheel zooms, dragging moves the map; it opens on the nation's
 //! own states.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -140,6 +140,11 @@ pub(super) fn steer(ui: &egui::Ui, resp: &egui::Response, rect: Rect, v: &mut Vi
 /// The map; returns the state clicked. `own`: the states of the nation
 /// being edited (bright; the rest faded), `picked`: lit up.
 pub fn map(ui: &mut egui::Ui, cx: &Cx, id: egui::Id, own: &[u32], picked: &[u32], size: Vec2) -> Option<u32> {
+    painted(ui, cx, id, own, picked, &BTreeMap::new(), size)
+}
+
+/// [`map`] with the states of `paint` in its colours.
+pub fn painted(ui: &mut egui::Ui, cx: &Cx, id: egui::Id, own: &[u32], picked: &[u32], paint: &BTreeMap<u32, [u8; 3]>, size: Vec2) -> Option<u32> {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, Color32::from_rgb(SEA[0] / 2, SEA[1] / 2, SEA[2] / 2));
@@ -166,14 +171,14 @@ pub fn map(ui: &mut egui::Ui, cx: &Cx, id: egui::Id, own: &[u32], picked: &[u32]
     let drawn = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (r.key, &lit, own, hover).hash(&mut h);
+        (r.key, &lit, own, hover, paint).hash(&mut h);
         h.finish()
     };
     let have: Option<(u64, egui::TextureHandle)> = ui.data(|d| d.get_temp(tid));
     let tex = match have {
         Some((k, t)) if k == drawn => t,
         have => {
-            let img = picture(cx.facts, &r, own, &lit, hover);
+            let img = picture(cx.facts, &r, own, &lit, paint, hover);
             let t = match have {
                 Some((_, mut t)) => {
                     t.set(img, egui::TextureOptions::NEAREST);
@@ -229,7 +234,7 @@ pub fn state_label(f: &MapFacts, s: u32) -> String {
 
 /// The map's picture: states in their nation's colour (`own` bright, the
 /// others faded), borders darker, `lit` lit up, `hover` lighter.
-fn picture(f: &MapFacts, r: &Raster, own: &[u32], lit: &[u32], hover: Option<u32>) -> egui::ColorImage {
+fn picture(f: &MapFacts, r: &Raster, own: &[u32], lit: &[u32], paint: &BTreeMap<u32, [u8; 3]>, hover: Option<u32>) -> egui::ColorImage {
     let colour_of: HashMap<u32, [u8; 3]> = f.nations.iter().map(|n| (n.id, n.colour)).collect();
     // by state id (an index: this runs for every cell)
     let top = r.boxes.keys().copied().max().unwrap_or(0) as usize;
@@ -239,6 +244,9 @@ fn picture(f: &MapFacts, r: &Raster, own: &[u32], lit: &[u32], hover: Option<u32
         let mut c = if own.is_empty() || own.contains(&s) { base } else { mix(base, [150, 150, 145], 0.6) };
         if lit.binary_search(&s).is_ok() {
             c = PICKED;
+        }
+        if let Some(&p) = paint.get(&s) {
+            c = p;
         }
         if hover == Some(s) {
             c = mix(c, [255, 255, 255], 0.45);
@@ -337,7 +345,7 @@ mod tests {
     fn colours_of_the_picture() {
         let f = facts();
         let r = raster(&f).unwrap();
-        let img = picture(&f, &r, &[], &[6], None);
+        let img = picture(&f, &r, &[], &[6], &BTreeMap::new(), None);
         let at = |x: usize, y: usize| img.pixels[y * r.w + x];
         assert_eq!(at(1000, 100), Color32::from_rgb(PICKED[0], PICKED[1], PICKED[2]));
         assert_eq!(at(100, 100), Color32::from_rgb(NO_STATE[0], NO_STATE[1], NO_STATE[2]));

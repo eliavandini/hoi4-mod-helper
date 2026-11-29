@@ -639,6 +639,7 @@ pub fn import(src: &Source, out: &Path, meta: &ModMeta, proj: &Projection, progr
             color,
             ideology,
             no_units: false,
+            later: None,
             extra,
         });
         for &s in states {

@@ -18,6 +18,7 @@ pub mod picker;
 pub mod provmap;
 pub mod statemap;
 pub mod stockpile;
+pub mod territory;
 pub mod tools;
 pub mod tree;
 pub mod wizard;
@@ -86,6 +87,8 @@ pub enum Page {
     Air,
     /// The army of a nation: its order of battle, divisions on the map.
     Army,
+    /// What a nation holds at the start and after focuses, and its ties.
+    Territory,
 }
 
 /// Draw `f` in the space left in `ui`, clipped to it: what it draws never
@@ -352,6 +355,7 @@ pub struct Screen {
     navy: navy::NavyState,
     air: air::AirState,
     army: army::ArmyState,
+    territory: territory::TerritoryState,
     /// Ask before deleting all of a nation's content.
     ask_delete_pkg: Option<String>,
     pub ask_close: bool,
@@ -404,6 +408,7 @@ impl Screen {
             navy: navy::NavyState::default(),
             air: air::AirState::default(),
             army: army::ArmyState::default(),
+            territory: territory::TerritoryState::default(),
             ask_delete_pkg: None,
             ask_close: false,
             close_ok: false,
@@ -457,6 +462,7 @@ impl Screen {
                 self.army.open_at(what.as_deref());
                 Page::Army
             }
+            "territory" => Page::Territory,
             "loc" => Page::Localisation,
             "files" => Page::Files,
             p => Kind::all().find(|k| k.spec().label.to_lowercase().starts_with(p)).map(Page::Kind).or_else(|| tools::Tool::ALL.into_iter().find(|t| t.label().to_lowercase().contains(p)).map(Page::Tool)).unwrap_or(Page::Overview),
@@ -707,7 +713,7 @@ impl Screen {
         let (docs, user_dir) = (self.docs.1.clone(), self.docs.2.clone());
         let mut nav = None;
         {
-            let Screen { store, base, gfx, settings, msg, loc, page, tree, form, kind_filter, new_group, files, import, check, tools, navy, air, army, .. } = self;
+            let Screen { store, base, gfx, settings, msg, loc, page, tree, form, kind_filter, new_group, files, import, check, tools, navy, air, army, territory, .. } = self;
             let st = store.as_mut().unwrap();
             loc.refresh(st, &settings.language);
             let nation = facts.nations.iter().find(|n| n.tag == pkg);
@@ -726,6 +732,7 @@ impl Screen {
                 Page::Navy => navy::page(ui, &mut cx, navy),
                 Page::Air => air::page(ui, &mut cx, air),
                 Page::Army => army::page(ui, &mut cx, army),
+                Page::Territory => territory::page(ui, &mut cx, territory),
             });
         }
         if let Some(n) = nav {
@@ -916,6 +923,9 @@ impl Screen {
             let label = |name: &str, n: usize| if n > 0 { format!("{name}  {n}") } else { name.to_string() };
             ui.selectable_value(&mut page, Page::Overview, "🏠 Overview");
             ui.selectable_value(&mut page, Page::Trees, label("🌳 Focus trees", n(Kind::FocusTree)));
+            if pkg != SHARED {
+                ui.selectable_value(&mut page, Page::Territory, "   🗺 Territory and ties").on_hover_text("What the nation owns, holds, cores and claims at the start and after the focuses you pick, and the nations its focuses ally it with or fight");
+            }
             const MAIN: [Kind; 8] = [Kind::Event, Kind::Decision, Kind::DecisionCategory, Kind::Idea, Kind::Character, Kind::CountryHistory, Kind::DivisionTemplate, Kind::SharedFocus];
             for k in MAIN {
                 ui.selectable_value(&mut page, Page::Kind(k), label(&format!("   {}", k.label()), n(k)));

@@ -159,8 +159,32 @@ pub struct Nation {
     /// (the content's Army page does); kept so older maps still read.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_units: bool,
+    /// It starts without land and comes into the game later; its land are
+    /// the states it has cores on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<Later>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// How a nation that starts without land comes into the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Later {
+    /// Released by the owner of its cores: a decision the build makes, a
+    /// peace conference, or `release` in the content.
+    Releasable,
+    /// Rises in a civil war in its cores (the content's "Rebels rise" effect).
+    Rebels,
+}
+
+impl Later {
+    pub fn label(self) -> &'static str {
+        match self {
+            Later::Releasable => "releasable",
+            Later::Rebels => "rebels",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

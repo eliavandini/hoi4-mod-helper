@@ -64,6 +64,10 @@ pub struct MapFacts {
     pub nations: Vec<NationInfo>,
     pub states: BTreeSet<Id>,
     pub state_names: BTreeMap<Id, String>,
+    /// The nations with a core on each state (the owner when the map sets none).
+    pub cores: BTreeMap<Id, Vec<Id>>,
+    /// Who holds a state at the start, where not its owner.
+    pub occupiers: BTreeMap<Id, Id>,
     pub provinces: u32,
     /// Why the tags could not be made (a bad tag of a nation).
     pub tag_error: Option<String>,
@@ -129,6 +133,10 @@ impl Editor {
         for (id, s) in d.states.iter() {
             out.states.insert(id);
             out.state_names.insert(id, s.name.clone());
+            out.cores.insert(id, s.core_nations());
+            if let Some(o) = s.occupier() {
+                out.occupiers.insert(id, o);
+            }
         }
         let mut px = StatePixels { labels: Some(doc.labels.clone()), province_state: vec![GONE; d.provinces.cap()], province_names: vec![String::new(); d.provinces.cap()], ..Default::default() };
         for (p, pr) in d.provinces.iter() {

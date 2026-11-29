@@ -56,7 +56,7 @@ pub use content_link::{GONE, MapFacts, NationInfo, WATER};
 #[cfg(test)]
 pub use content_link::StatePixels;
 use doc::Doc;
-use model::{Adjacency, Id, Kind, Nation, Province, Region, State};
+use model::{Adjacency, Id, Kind, Later, Nation, Province, Region, State};
 use ops::{Constraint, GenParams, Retile};
 use render::{Overlay, RenderStyle};
 use validate::{Issue, Severity};
@@ -260,7 +260,11 @@ pub struct Settings {
     pub lasso_onto: bool,
     /// The Cut tool on the States level also cuts the provinces it crosses.
     pub cut_provinces: bool,
+    /// The Border tool draws a wall: a line that cuts the land provinces
+    /// along it and blocks the borders it makes.
+    pub wall: bool,
     pub params: GenParams,
+    /// Once the map's opacity; now the HOI4 map layer's (this is its first value).
     pub opacity: f32,
     pub labels: bool,
     pub borders: bool,
@@ -295,6 +299,7 @@ impl Default for Settings {
             constraint: Constraint::default(),
             lasso_onto: false,
             cut_provinces: false,
+            wall: false,
             params: GenParams::default(),
             opacity: 0.7,
             labels: true,
@@ -351,6 +356,8 @@ enum Act {
     DissolveStates,
     GenerateStates,
     NewNationFromSel,
+    /// A nation without land with cores on the selected states.
+    NewLandless(Later),
     SetImpassable(bool),
     MergeNations,
     DivideNations,
@@ -1183,7 +1190,11 @@ impl Editor {
                     self.run("Generate states", |d, g| Ok(format!("{} states for {} nations", d.generate_states(&nations, g)?, nations.len())));
                 }
             }
-            Act::NewNationFromSel => {
+            Act::NewNationFromSel | Act::NewLandless(_) => {
+                let later = match act {
+                    Act::NewLandless(l) => Some(l),
+                    _ => None,
+                };
                 let states: Vec<Id> = match &self.doc {
                     Some(doc) => {
                         let mut seen = FxHashSet::default();
@@ -1193,8 +1204,14 @@ impl Editor {
                 };
                 let mut new_id = 0;
                 self.run("New nation", |d, _| {
-                    new_id = d.new_nation_from(&states)?;
-                    Ok(format!("new nation {}", d.data.nation_name(new_id)))
+                    new_id = match later {
+                        Some(l) => d.new_landless_nation(&states, l)?,
+                        None => d.new_nation_from(&states)?,
+                    };
+                    Ok(match later {
+                        Some(l) => format!("new nation {} ({}): no land, cores on {} states", d.data.nation_name(new_id), l.label(), states.len()),
+                        None => format!("new nation {}", d.data.nation_name(new_id)),
+                    })
                 });
                 if new_id != 0 {
                     self.set_level(Level::Nations);
@@ -1663,6 +1680,16 @@ impl Editor {
 
     /// Draw the overlay and handle map input. Returns true if the editor uses
     /// the primary button (so the viewer must not pan with it).
+    /// The map's picture (the HOI4 map layer of the viewer's list).
+    pub fn draw_map(&mut self, dc: &DrawCtx, tiles: &mut TileManager, crs: Crs, opacity: f32) {
+        let Some(pl) = self.placement(crs) else { return };
+        self.refresh_style();
+        let Some(doc) = self.doc.as_ref() else { return };
+        let overlay = Overlay { labels: doc.labels.clone(), style: self.style.clone(), w: doc.w, h: doc.h, generation: self.overlay_gen };
+        view::draw_raster(dc, tiles, OVERLAY_LAYER, &overlay, &pl, opacity);
+        tiles.warm_overview(dc.ctx, OVERLAY_LAYER, &overlay);
+    }
+
     pub fn map_view(&mut self, dc: &DrawCtx, response: &egui::Response, tiles: &mut TileManager, crs: Crs) -> bool {
         if self.doc.is_none() {
             let text = if let Some((p, _)) = &self.loading {
@@ -1677,11 +1704,8 @@ impl Editor {
             dc.painter.text(dc.rect.center(), Align2::CENTER_CENTER, "provinces.bmp has no georeference (provinces.wld)", FontId::proportional(16.0), ERR);
             return false;
         };
-        self.refresh_style();
-        let doc = self.doc.as_ref().unwrap();
-        let overlay = Overlay { labels: doc.labels.clone(), style: self.style.clone(), w: doc.w, h: doc.h, generation: self.overlay_gen };
-        view::draw_raster(dc, tiles, OVERLAY_LAYER, &overlay, &pl, self.settings.opacity);
-        tiles.warm_overview(dc.ctx, OVERLAY_LAYER, &overlay);
+        // the map itself is drawn where its layer is ([`Editor::draw_map`])
+        let _ = tiles;
 
         // hover
         self.hover = response.hover_pos().and_then(|p| pl.world_to_pixel(dc.cam.to_world(dc.rect, p)));
@@ -1748,7 +1772,7 @@ impl Editor {
         if tool != Tool::Lasso {
             self.lasso = None;
         }
-        if tool != Tool::Cut {
+        if tool != Tool::Cut && tool != Tool::Border {
             self.cut = None;
         }
         if tool == Tool::Pan {
@@ -1940,6 +1964,11 @@ impl Editor {
             self.sel_adj = None;
             return;
         }
+        if self.settings.wall {
+            self.cut_input(dc.ctx, response, pos, origin, px_scale);
+            return;
+        }
+        self.cut = None;
         if response.drag_started_by(PointerButton::Primary) && self.border_stroke.is_none() {
             if let Some(o) = origin {
                 self.border_stroke = Some(BorderStroke { last: o, make: None, changed: 0 });
@@ -2280,12 +2309,26 @@ impl Editor {
             self.hover_ui(ui);
             self.validation_ui(ui, &mut acts);
             self.mod_options_ui(ui, &mut acts);
-            egui::CollapsingHeader::new("Background layers").default_open(false).show(ui, |ui| {
-                for l in layers.iter_mut().rev() {
+            egui::CollapsingHeader::new("Layers").id_salt("background layers").default_open(true).show(ui, |ui| {
+                ui.label(RichText::new("Top of the list is drawn on top: move a map above the HOI4 map to see it over the provinces. Web maps and files are added in the 🗺 Viewer.").small().weak());
+                let n = layers.len();
+                let mut swap = None;
+                for i in (0..n).rev() {
+                    let l = &mut layers[i];
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut l.cfg.visible, &l.cfg.name);
-                        ui.add(egui::Slider::new(&mut l.cfg.opacity, 0.0..=1.0).show_value(false));
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("⏶").small()).on_hover_text("Move up").clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("⏷").small()).on_hover_text("Move down").clicked() {
+                            swap = Some((i, i - 1));
+                        }
+                        let name = if l.cfg.kind == crate::layers::LayerKind::HoiMap { RichText::new(&l.cfg.name).strong() } else { RichText::new(&l.cfg.name) };
+                        ui.checkbox(&mut l.cfg.visible, name);
+                        ui.add(egui::Slider::new(&mut l.cfg.opacity, 0.0..=1.0).show_value(false)).on_hover_text("opacity");
                     });
+                }
+                if let Some((a, b)) = swap {
+                    layers.swap(a, b);
                 }
             });
         });
@@ -2369,7 +2412,7 @@ impl Editor {
                     (Tool::Link, _) => ("🔗 Link", "L · click two provinces to add an adjacency"),
                     (Tool::Border, _) => (
                         "⛔ Border",
-                        "I · click a border between two provinces to make it impassable (click again: passable); drag across borders to block (or open) them all",
+                        "I · click a border between two provinces to make it impassable (click again: passable); drag across borders to block (or open) them all; with 'draw a wall', draw a line freehand to cut the provinces along it and block it",
                     ),
                     (Tool::Pan, _) => ("✋ Pan", "P · left drag pans (middle/right drag always pans)"),
                     (Tool::Draw, _) => ("〰 Draw", "D · click the points of a new river, from its source to its mouth"),
@@ -2412,7 +2455,6 @@ impl Editor {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Slider::new(&mut self.settings.opacity, 0.0..=1.0).text("opacity"));
             ui.checkbox(&mut self.settings.borders, "borders");
             ui.checkbox(&mut self.settings.labels, "names");
             ui.checkbox(&mut self.settings.adjacencies, "adjacencies");
@@ -2424,6 +2466,9 @@ impl Editor {
                 RichText::new("Impassable borders are red. Units cannot cross them; railways avoid them. Drag along a ridge to block every border it crosses.")
                     .small()
                     .weak(),
+            );
+            ui.checkbox(&mut self.settings.wall, "draw a wall").on_hover_text(
+                "Hold the button and draw a line freehand: the land provinces it runs through are cut along it, and the borders along the line become impassable (one undo step). Ends a little short of a border are carried on to it. Esc drops the line.",
             );
         }
         if self.settings.mode.effective(self.settings.level) == MapMode::SizeVsTarget {
@@ -2962,6 +3007,12 @@ impl Editor {
 
     fn actions_ui(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let level = self.settings.level;
+        // nations without land have no pixels to click
+        let landless: Vec<(Id, String)> = self
+            .doc
+            .as_ref()
+            .map(|d| d.data.nations.iter().filter_map(|(id, n)| n.later.map(|l| (id, format!("{} ({})", n.name, l.label())))).collect())
+            .unwrap_or_default();
         egui::CollapsingHeader::new("Actions").id_salt("actions").default_open(true).show(ui, |ui| {
             let has = !self.sel.is_empty();
             let two = self.sel.len() >= 2;
@@ -3018,6 +3069,20 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| {
                         btn(ui, has, "Generate states", "regroup the provinces of the selected states' nations into states (size parameters below)", Act::GenerateStates);
                         btn(ui, has, "New nation", "make the selected states a new nation", Act::NewNationFromSel);
+                        btn(
+                            ui,
+                            has,
+                            "New releasable nation",
+                            "a nation that starts without land, with cores on the selected states (they keep their owner); the owner can release it (a decision the build makes, or a peace conference)",
+                            Act::NewLandless(Later::Releasable),
+                        );
+                        btn(
+                            ui,
+                            has,
+                            "New rebels",
+                            "a nation that starts without land, with cores on the selected states; it rises in a civil war there (the \"Rebels rise\" effect of the content wizard)",
+                            Act::NewLandless(Later::Rebels),
+                        );
                         btn(ui, has, "Impassable", "units cannot enter (like the Sahara)", Act::SetImpassable(true));
                         btn(ui, has, "Passable", "", Act::SetImpassable(false));
                     });
@@ -3035,6 +3100,16 @@ impl Editor {
                         btn(ui, has, "Generate states", "regroup the selected nations' provinces into states", Act::GenerateStates);
                     });
                     ui.label(RichText::new("Paint tool: states the brush touches join the first selected nation. To move single provinces, paint them into a state of the other nation.").small().weak());
+                    if !landless.is_empty() {
+                        ui.label(RichText::new("Without land (made on the States level; their cores are set on each state):").small());
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, name) in &landless {
+                                if ui.link(name).clicked() {
+                                    acts.push(Act::Select(Level::Nations, vec![*id]));
+                                }
+                            }
+                        });
+                    }
                 }
                 Level::AirZones | Level::SeaZones => {
                     ui.horizontal_wrapped(|ui| {
@@ -3990,7 +4065,11 @@ fn state_props(ui: &mut egui::Ui, id: Id, s: &mut State, doc: &Doc, filter: &mut
 
 fn nation_props(ui: &mut egui::Ui, id: Id, n: &mut Nation, doc: &Doc, acts: &mut Vec<Act>) {
     let d = &doc.data;
-    let states = doc.index.states_of_nation(id);
+    let own = doc.index.states_of_nation(id);
+    // without land: the states it has cores on
+    let cored: Vec<Id> = d.states.iter().filter(|(_, s)| s.cores.as_ref().is_some_and(|c| c.contains(&id))).map(|(s, _)| s).collect();
+    let landless = own.is_empty() && n.later.is_some();
+    let states: &[Id] = if landless { &cored } else { own };
     egui::Grid::new("nationprops").num_columns(2).show(ui, |ui| {
         ui.label("name");
         ui.text_edit_singleline(&mut n.name);
@@ -4050,7 +4129,15 @@ fn nation_props(ui: &mut egui::Ui, id: Id, n: &mut Nation, doc: &Doc, acts: &mut
             }
         });
         ui.end_row();
-        ui.label("states");
+        if landless {
+            ui.label("comes in").on_hover_text("It starts without land; it comes into the game in the states it has cores on");
+            egui::ComboBox::from_id_salt("later").selected_text(n.later.map(Later::label).unwrap_or_default()).show_ui(ui, |ui| {
+                ui.selectable_value(&mut n.later, Some(Later::Releasable), "releasable: the owner of its cores releases it");
+                ui.selectable_value(&mut n.later, Some(Later::Rebels), "rebels: it rises in a civil war");
+            });
+            ui.end_row();
+        }
+        ui.label(if landless { "cores on" } else { "states" });
         ui.vertical(|ui| {
             for &s in states.iter().take(12) {
                 if ui.link(d.state_name(s)).clicked() {

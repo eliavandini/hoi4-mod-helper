@@ -24,10 +24,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::doc::Doc;
 use super::lasso::most;
-use super::model::Id;
+use super::model::{Adjacency, Id, Kind};
 use super::ops::{MIN_PROVINCE_PX, pixel_parts};
 use super::rivers_ui::to_screen;
-use super::{Editor, Level};
+use super::{Editor, Level, Tool};
 use crate::layers::Placement;
 use crate::view::DrawCtx;
 
@@ -304,6 +304,95 @@ impl Doc {
         }
         (out, provinces_cut)
     }
+
+    /// A wall along a line (map pixel coordinates; ends up to `reach` px
+    /// short of a border are carried on to it): the land provinces it
+    /// divides are cut along it, then every border between land provinces on
+    /// opposite sides of it, where they touch next to the line, is made
+    /// impassable. Returns how many provinces were cut off and how many
+    /// borders blocked.
+    pub fn wall(&mut self, pts: &[[f64; 2]], reach: f64) -> (usize, usize) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (pts, line, land) = {
+            let lab = self.labels.read();
+            let owner = |q: [f64; 2]| if q[0] >= 0.0 && q[1] >= 0.0 && q[0] < w as f64 && q[1] < h as f64 { lab.at(q[0] as u32, q[1] as u32) } else { 0 };
+            // an end is carried on only out of land (not from the sea to a coast)
+            let land_at = |q: [f64; 2]| Some(owner(q)).filter(|&p| p != 0 && self.data.kind(p) == Kind::Land).unwrap_or(0);
+            let Some(&first) = pts.first() else { return (0, 0) };
+            let pts = extend_ends(pts, reach, owner, land_at(first));
+            let last = *pts.last().unwrap();
+            let pts = extend_ends(&pts, reach, owner, land_at(last));
+            let line = line_cells(&pts, w, h);
+            let land: FxHashSet<Id> = line.iter().map(|&i| lab.px[i]).filter(|&p| p != 0 && self.data.kind(p) == Kind::Land).collect();
+            (pts, line, land)
+        };
+        let cut: usize = self.cut_provinces(&line, Some(&land)).iter().map(|c| c.1.len()).sum();
+        // which side of the line a point is on: of the nearest segment
+        let side = |q: [f64; 2]| -> f64 {
+            let mut best = (f64::MAX, 0.0);
+            for s in pts.windows(2) {
+                let (a, b) = (s[0], s[1]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 0.0 { (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let d = dist(q, [a[0] + dx * t, a[1] + dy * t]);
+                if d < best.0 {
+                    best = (d, dx * (q[1] - a[1]) - dy * (q[0] - a[0]));
+                }
+            }
+            best.1
+        };
+        let lab = self.labels.read();
+        let is_land = |p: Id| p != 0 && self.data.kind(p) == Kind::Land;
+        let near = |i: usize| -> Vec<usize> {
+            let (x, y) = (i % w, i / w);
+            let mut v = Vec::with_capacity(4);
+            if x > 0 { v.push(i - 1) }
+            if x + 1 < w { v.push(i + 1) }
+            if y > 0 { v.push(i - w) }
+            if y + 1 < h { v.push(i + w) }
+            v
+        };
+        // the pixels beside the line, and the side each province beside it is
+        // on (by most of them; not the line's own, which went to either side)
+        let on: FxHashSet<usize> = line.iter().copied().collect();
+        let mut band = on.clone();
+        band.extend(line.iter().flat_map(|&i| near(i)));
+        let mut votes: FxHashMap<Id, i64> = FxHashMap::default();
+        for &i in band.iter().filter(|i| !on.contains(i)) {
+            let p = lab.px[i];
+            let s = side([(i % w) as f64 + 0.5, (i / w) as f64 + 0.5]);
+            if is_land(p) && s.abs() > 1e-9 {
+                *votes.entry(p).or_default() += if s > 0.0 { 1 } else { -1 };
+            }
+        }
+        let mut pairs: FxHashMap<(Id, Id), ([i64; 2], [i64; 2])> = FxHashMap::default();
+        let mut band: Vec<usize> = band.into_iter().collect();
+        band.sort_unstable();
+        for i in band {
+            let a = lab.px[i];
+            let Some(&va) = votes.get(&a) else { continue };
+            for j in near(i) {
+                let b = lab.px[j];
+                if a < b && is_land(b) && votes.get(&b).is_some_and(|&vb| (va > 0) != (vb > 0)) {
+                    pairs.entry((a, b)).or_insert(([(i % w) as i64, (i / w) as i64], [(j % w) as i64, (j / w) as i64]));
+                }
+            }
+        }
+        drop(lab);
+        let mut pairs: Vec<_> = pairs.into_iter().collect();
+        pairs.sort_unstable_by_key(|p| p.0);
+        let mut walls = 0;
+        // pushed as they are: the contacts in `stats` are still those from before the cut
+        for ((a, b), (start, stop)) in pairs {
+            if self.impassable_border(a, b).is_none() {
+                let name = format!("{} - {}", self.data.prov_name(a), self.data.prov_name(b));
+                self.data.adjacencies.push(Adjacency { from: a, to: b, kind: "impassable".into(), through: None, start: Some(start), stop: Some(stop), rule: String::new(), name, extra: Default::default() });
+                walls += 1;
+            }
+        }
+        (cut, walls)
+    }
 }
 
 impl Editor {
@@ -338,6 +427,21 @@ impl Editor {
     /// Cut along a line (map pixel coordinates) on the Provinces or States
     /// level; ends up to `reach` px short of the border are carried on to it.
     pub(super) fn finish_cut(&mut self, pts: &[[f64; 2]], reach: f64) {
+        if self.settings.tool == Tool::Border {
+            if pts.len() < 2 {
+                self.info("wall: hold the button and draw a line");
+                return;
+            }
+            self.run("Draw a wall", |d, _| {
+                let (cut, walls) = d.wall(pts, reach);
+                if walls == 0 {
+                    bail!("the line blocks no border: draw it across land provinces");
+                }
+                Ok(format!("wall: {walls} borders impassable, {cut} provinces cut off along it"))
+            });
+            self.sel_adj = None;
+            return;
+        }
         let Some(doc) = &self.doc else { return };
         let level = self.settings.level;
         let states = level == Level::States;
@@ -508,6 +612,31 @@ mod tests {
         assert!(ext[0][0] < 2.0 && ext[3][0] >= 8.0);
         assert_eq!(extend_ends(&line, 1.0, owner, 1).len(), 2, "too far");
         assert_eq!(extend_ends(&line, 3.0, owner, 2).len(), 2, "not in what it cuts");
+    }
+
+    #[test]
+    fn a_wall_cuts_and_blocks() {
+        let mut doc = map();
+        // across 1–4 on row 3, from short of the map's edge (carried on) to past it
+        let (cut, walls) = step(&mut doc, |d| d.wall(&[[1.5, 3.5], [10.0, 3.2], [21.0, 3.5]], 4.0));
+        assert_eq!(cut, 4, "each of 1–4 in two");
+        assert_eq!(doc.can_undo(), Some("step"));
+        let lab = doc.labels.read().px.clone();
+        let top: Vec<Id> = (0..4).map(|k| lab[k * 5]).collect();
+        let bottom: Vec<Id> = (0..4).map(|k| lab[7 * 20 + k * 5]).collect();
+        assert_eq!(bottom, [1, 2, 3, 4], "the bigger pieces keep the provinces");
+        let wall = |a: Id, b: Id| doc.impassable_border(a, b).is_some();
+        // every contact across the line is blocked, none along it
+        for &t in &top {
+            for &b in &bottom {
+                assert_eq!(wall(t, b), doc.stats.border_len(t, b) > 0, "{t} | {b}");
+            }
+        }
+        assert!(top.windows(2).chain(bottom.windows(2)).all(|p| !wall(p[0], p[1])));
+        assert!(walls >= 4);
+        assert_eq!(doc.data.adjacencies.len(), walls, "and nothing else");
+        // over the sea only: nothing
+        assert_eq!(step(&mut doc, |d| d.wall(&[[13.5, 8.5], [18.5, 9.5]], 4.0)), (0, 0));
     }
 
     #[test]

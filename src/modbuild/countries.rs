@@ -345,9 +345,46 @@ pub fn save_flags(rgb: &[u8], root: &Path, tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// The decisions that release the releasable nations (tag, name): a
+/// category, and one decision each for the owner of states it has cores
+/// on, which hands those states over (the nation is independent, not a
+/// puppet). Returns (category file, decisions file, localisation lines);
+/// None without releasable nations.
+pub fn release_decisions(nations: &[(String, String)]) -> Option<(String, String, Vec<String>)> {
+    if nations.is_empty() {
+        return None;
+    }
+    let any = nations.iter().map(|(t, _)| format!("\t\t\t\tis_core_of = {t}\n")).collect::<String>();
+    let category = format!("mh_release_nations = {{\n\ticon = generic_independence\n\tvisible = {{\n\t\tany_owned_state = {{\n\t\t\tOR = {{\n{any}\t\t\t}}\n\t\t}}\n\t}}\n}}\n");
+    let mut decisions = String::from("mh_release_nations = {\n");
+    let mut loc = vec![" mh_release_nations: \"Release nations\"".to_string()];
+    for (t, name) in nations {
+        decisions.push_str(&format!(
+            "\tmh_release_{t} = {{\n\t\ticon = generic_form_nation\n\t\tcost = 25\n\t\tvisible = {{\n\t\t\tNOT = {{ country_exists = {t} }}\n\t\t\tany_owned_state = {{ is_core_of = {t} }}\n\t\t}}\n\t\tavailable = {{ has_war = no }}\n\t\tcomplete_effect = {{\n\t\t\tevery_owned_state = {{\n\t\t\t\tlimit = {{ is_core_of = {t} }}\n\t\t\t\ttransfer_state_to = {t}\n\t\t\t}}\n\t\t}}\n\t\tai_will_do = {{ factor = 0 }}\n\t}}\n"
+        ));
+        let n = name.replace('"', "'");
+        loc.push(format!(" mh_release_{t}: \"Release {n}\""));
+        loc.push(format!(" mh_release_{t}_desc: \"{n} becomes independent in the states it has cores on.\""));
+    }
+    decisions.push_str("}\n");
+    Some((category, decisions, loc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_decisions_read() {
+        assert!(release_decisions(&[]).is_none());
+        let (cat, dec, loc) = release_decisions(&[("TUS".into(), "Tuscany".into()), ("B01".into(), "Bozen \"x\"".into())]).unwrap();
+        for t in [&cat, &dec] {
+            assert!(crate::content::script::Script::parse(t).errors.is_empty(), "{t}");
+        }
+        assert!(cat.contains("is_core_of = TUS") && cat.contains("is_core_of = B01"));
+        assert!(dec.contains("mh_release_B01 = {") && dec.contains("transfer_state_to = B01"));
+        assert!(loc.contains(&" mh_release_B01: \"Release Bozen 'x'\"".to_string()));
+    }
 
     #[test]
     fn names() {

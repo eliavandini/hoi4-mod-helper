@@ -482,6 +482,24 @@ fn param_ui(ui: &mut egui::Ui, cx: &Cx, lists: &mut Lists, id: egui::Id, p: Para
         Param::Number | Param::Word | Param::Text | Param::Date => {
             ui.add(egui::TextEdit::singleline(value).id(id).desired_width(if p == Param::Number { 90.0 } else { 220.0 }));
         }
+        Param::States => {
+            ui.add(egui::TextEdit::singleline(value).id(id).desired_width(220.0).hint_text("52 53 54, or all"));
+            // a state picked on the map goes in, or out when it is there
+            if let Some(s) = super::statemap::button(ui, cx, id.with("map"), "", false) {
+                let s = s.to_string();
+                let mut v: Vec<String> = value.split_whitespace().filter(|x| *x != "all").map(String::from).collect();
+                match v.iter().position(|x| *x == s) {
+                    Some(i) => _ = v.remove(i),
+                    None => v.push(s),
+                }
+                *value = v.join(" ");
+            }
+            if let Some(n) = cx.nation
+                && ui.small_button("all of its states").clicked()
+            {
+                *value = n.states.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            }
+        }
         Param::Loc => {
             ui.add(egui::TextEdit::singleline(value).id(id).desired_width(220.0).hint_text("localisation key"));
             if let Some(t) = cx.text(value.trim()) {

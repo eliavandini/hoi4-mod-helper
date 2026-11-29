@@ -2,8 +2,9 @@
 
 Map tools for the Tyrol / Trentino HOI4 total conversion:
 
-1. a **layer viewer**: rasters (BMP, GeoTIFF, PNG, JPEG) and the
+1. a **layer viewer**: rasters (BMP, GeoTIFF, PNG, JPEG), the
    administrative boundaries, rivers and lakes of OpenStreetMap extracts,
+   web maps (OpenStreetMap, satellite imagery) and the HOI4 map itself,
    stacked as layers that can be toggled, reordered, moved, restyled and
    imported;
 2. a **map editor** for the mod's map: provinces, states, nations, air and sea
@@ -60,6 +61,12 @@ An OSM layer draws:
 
 The layer's Display section has a row per admin level and per kind of water
 (show, colour); "Line width" scales all of them.
+
+## Installing on Linux
+
+`./packaging/install.sh` builds the app and installs it for your user: the
+binary in `~/.local/bin`, a menu entry and the icon. Set `PREFIX` to install
+elsewhere (`PREFIX=/usr/local sudo -E ./packaging/install.sh`).
 
 ## Releases
 
@@ -207,6 +214,20 @@ The side panel shows the layer list, the selected layer's properties, and an
 inspector with the pixel coordinates and raw values (palette index, RGB,
 height…) of every visible raster under the cursor.
 
+- **+ Web** adds a map from the internet: OpenStreetMap or satellite
+  imagery (Esri World Imagery). Its tiles are fetched as you look (two at a
+  time, as the OpenStreetMap tile policy asks), kept for a month in
+  mod-helper's cache folder (`tiles/`), and bent into the project's map
+  projection, so they line up with the other layers. A project without a
+  map projection cannot show them. The providers' credits show in the
+  corner of the map.
+- **HOI4 map**: the project's map, as the map editor colours it, is a layer
+  of the list too (shown in the viewer once the map is open). Move a layer
+  above it to see that layer over the provinces, in the viewer and in the
+  map editor. Its opacity is the layer's.
+- TIFFs may be compressed with ZSTD (GDAL's `COMPRESS=ZSTD`), besides
+  Deflate, LZW and PackBits.
+
 Only the layers that are shown are in memory. A raster is decoded whole (a
 20,000 × 12,000 px float GeoTIFF takes a gigabyte, an OSM extract some
 50–70 MB), so a hidden layer is not read when the project opens: it is read
@@ -214,6 +235,18 @@ when ticked, and dropped again when unticked, its memory handed back. Once
 read, its size and georeference are kept, so a hidden layer can still be
 framed ("Zoom to", "Fit all") and lend its georeference to a raster of the
 same size; "Zoom to" on one never read shows it and frames it once read.
+
+**Render** (a raster layer's properties) says how a TIFF is held:
+- **Full**: decoded whole. Fast at every zoom; as much memory as the image
+  (a 20,052 × 12,426 float slope map: 1 GB).
+- **Conservative**, as QGIS does: one pass over the file keeps an overview
+  (at most 4096 px a side) for the views zoomed out; zoomed in, the strips or
+  tiles under the screen are read from the file, the last 256 MB of them
+  kept. The same slope map takes 38 MB, a 65,281 × 40,321 one (5 GB on disk)
+  100 MB. The inspector reads its values from the file.
+- **Automatic** (the default): conservative over 1 GB decoded.
+
+Changing it reads the layer again. BMP, PNG and JPEG are always read whole.
 
 Tests: `cargo test` runs the unit tests. `MOD_HELPER_TEST_MAPS=<the mod's
 maps folder> cargo test --release -- --include-ignored` also runs the tests
@@ -232,8 +265,9 @@ never touch mod-helper's own data folder.
 Switch with **✏ Map editor** in the menu bar (or start with `--editor`). It
 edits the project's map: `provinces.bmp` plus `provinces.json` (names,
 types, states, nations, strategic regions, adjacencies, overrides). The
-viewer's layers stay underneath ("Background layers" at the bottom of the
-panel).
+viewer's layers are drawn with it in the order of "Layers" at the bottom of
+the panel (top of the list on top), where the HOI4 map can be moved below
+other layers.
 
 **Levels** (keys `1`–`9`, `0`, `G`): what clicks select and what the actions work on.
 
@@ -358,6 +392,21 @@ action, undo, save, build) and counts as unsaved. The fields:
 - Nation: name, tag, colour, language (name lists), ruling ideology,
   settlement rank, capital. (Its divisions are made on the Army page of
   its content: the build places none.)
+- Nations without land (on the States level, from the selected states):
+  - **New releasable nation**, like Tuscany in the base game: it starts
+    with cores on the states and owns none. The build gives the owner of
+    those states a decision, "Release …" (category *Release nations*, at
+    peace, not taken by the AI), that hands them over, so it is
+    independent. A peace conference or `release` in the content works too.
+  - **New rebels**, like the sides of the Spanish civil war: the same, and
+    they rise with the content wizard's *Rebels rise* (Military): the
+    owner's states they have cores on, part of its army
+    (`transfer_units_fraction`), and their war on it.
+
+  They have no pixels, so the Nations level lists them under its actions.
+  Their capital is one of their cored states. They are not in the bookmark.
+  A nation with no land and no cores left is removed. A nation that gets
+  land is in the game from the start.
 - Zone: name. Adjacency: name, type, sea province crossed (an id of the
   map; marked in red when it is not a sea province touching both ends, or
   for a canal not a land province), rule, ends.
@@ -416,6 +465,12 @@ border between two provinces, as vanilla does along some mountain ridges
 impassable, click it again to open it. Drag across several borders to block
 them all; a drag that starts on a blocked border opens them instead. Blocked
 borders are drawn in red; units cannot cross them and railways go around.
+With "draw a wall" ticked, draw a line freehand instead: the land provinces
+it runs through are cut along it (as the Cut tool does), and every border
+between provinces on opposite sides of the line, where they touch next to it,
+becomes impassable, all as one undo step. An end that stops a little short of
+a border is carried on to it. Since HOI4 blocks whole borders, a province pair
+that also touches away from the line is blocked there too.
 
 **Inaccessible zones.** "Make impassable" turns the selection into impassable
 states of their nation. This is what vanilla does with the Sahara and the
@@ -946,6 +1001,16 @@ The nations are down the left. For the one picked:
   model to every player is marked, with a button that puts it inside that
   check. ✖ removes a line. The 🪄 of the field opens a page for one line:
   model, how many, who made it, a design (`variant_name`).
+- **Territory and ties** (🗺, below Focus trees): a state map of what the
+  nation owns, holds, cores and claims, at the start (the map and every
+  nation's history) or after the focuses you tick. Ticking a focus adds
+  the focuses it needs (the first of each prerequisite); one a done focus
+  excludes is greyed out. Below: what it gains and loses, its cores and
+  claims, and the nations its focuses ally it with (factions, guarantees,
+  subjects) or set it against (wars, war goals, civil wars). It reads the
+  effects without playing them: every branch of an `if` counts, and
+  `every_owned_state` follows only a limit of `is_core_of`,
+  `is_claimed_by` or `state` (other blocks are left out).
 - **Army** (🪖, below Division templates): the divisions a nation starts
   with. The build places none of its own (it once gave every nation a
   militia): a nation starts with the divisions of the order of battle its
@@ -1319,7 +1384,8 @@ It writes `<mods>/<folder>/` and `<mods>/<folder>.mod`:
   editor's naval bases), countries (with no divisions: those are the
   content's, from the Army page);
 - **countries:** one per nation, with tag, colour unlike its neighbours',
-  procedural flag, and name lists by language;
+  procedural flag, and name lists by language; for releasable nations the
+  decisions that release them (`common/decisions/mh_release_nations.txt`);
 - **other:** the bookmark, localisation, a tutorial pointed at this map (the
   vanilla one crashes on a new map), `descriptor.mod`, thumbnail, README;
 - **content:** the files of `<map>/content/`, `shared` first, then each
@@ -1399,7 +1465,9 @@ top, in metres.
 
 | Module | Purpose |
 |---|---|
-| `raster.rs` | in-memory rasters in their **native** form (palette indices stay indices, heights stay heights); BMP (own codec: 1/4/8/24/32-bit, RLE8), GeoTIFF (parallel chunk decoding; own reader for 8-bit palette/gray/RGB(A) TIFFs, the `tiff` crate for 16-bit/float), PNG/JPEG; colour maps; tile rendering |
+| `raster.rs` | in-memory rasters in their **native** form (palette indices stay indices, heights stay heights); BMP (own codec: 1/4/8/24/32-bit, RLE8), GeoTIFF (parallel chunk decoding; own reader for 8-bit palette/gray/RGB(A) TIFFs (none, LZW, Deflate, PackBits, ZSTD), the `tiff` crate for 16-bit/float), PNG/JPEG; colour maps; tile rendering |
+| `raster_lazy.rs` | the conservative way to show a big TIFF: an overview from one pass, then the chunks on screen read from the file through a 256 MB cache |
+| `webtiles.rs` | web map layers: OpenStreetMap / Esri satellite tiles fetched on two threads (`ureq`), cached on disk, drawn as meshes bent from Web Mercator into the project's projection |
 | `tiles.rs` | 512² tile pyramid, rendered on a worker pool, LRU-evicted above 1 GB of textures; style changes bump a generation so tiles re-render without flicker |
 | `geo.rs` | CRSs and projections (LAEA, UTM, Web Mercator; checked against GDAL), geotransforms, sidecar parsing |
 | `osm.rs` | three-pass `.osm.pbf` extraction of boundaries, rivers and lake outlines + cache |
